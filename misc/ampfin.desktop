@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ampfin
+GenericName=Musica
+Comment=Player Jellyfin con sincronizzazione dell'iPod (Rockbox)
+Exec=/home/mtvittori/.local/bin/ampfin
+Icon=ampfin
+Terminal=false
+StartupWMClass=ampfin
+Categories=AudioVideo;Audio;Player;
+Keywords=musica;jellyfin;ipod;rockbox;ampfin;

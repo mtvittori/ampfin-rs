@@ -3,7 +3,7 @@
 
 use crate::style::{self, p};
 use crate::views;
-use crate::{candidate_path, cover_path, AlbumSort, App, InfoTarget, IpodMsg, Msg, Page, PAGE_SCROLL};
+use crate::{candidate_path, cover_path, AlbumSort, App, InfoTarget, IpodMsg, Msg, Page, LYRICS_SCROLL, PAGE_SCROLL};
 use ampfin_core::covers::CoverCandidate;
 use ampfin_core::dr::DrBadgeStyle;
 use ampfin_core::info::{StreamQuality, TrackSort};
@@ -56,7 +56,7 @@ pub(crate) fn muted<'a>(content: impl text::IntoFragment<'a>, size: f32) -> text
 }
 
 pub(crate) fn icon<'a>(glyph: char, size: f32) -> text::Text<'a> {
-    text(glyph.to_string()).font(ICONS).size(size)
+    text(glyph.to_string()).font(ICONS).size(size).shaping(text::Shaping::Advanced)
 }
 
 /// One line that is cut where its space ends.
@@ -393,7 +393,8 @@ fn hero<'a>(picture: El<'a>, lines: Vec<El<'a>>, buttons: El<'a>) -> Item<'a> {
     Item::Custom(232.0, row![picture, info].spacing(24).align_y(Alignment::End).into())
 }
 
-/// The words of the song playing inside a dedicated scrollable container so long wrapped lines never overflow.
+/// Full scrollable lyrics panel: synced lines auto-scroll to keep the active line centered,
+/// and clicking any timed line seeks directly to that timestamp.
 fn lyrics_block<'a>(app: &'a App) -> (f32, El<'a>) {
     let waiting = |text: &'a str| (44.0, container(muted(text, 14.0)).padding([8, 0]).into());
     let Some((id, lines)) = &app.lyrics else {
@@ -406,30 +407,49 @@ fn lyrics_block<'a>(app: &'a App) -> (f32, El<'a>) {
         return waiting("Nessun testo per questo brano.");
     }
     let timed = lines.iter().any(|line| line.start.is_some());
-    let current = if timed {
-        lines.iter().rposition(|line| line.start.is_some_and(|start| start <= app.position))
-    } else {
-        None
-    };
-    let center = current.unwrap_or(0);
-    let from = center.saturating_sub(5);
-    let to = (from + 14).min(lines.len());
+    let current = app.current_lyric_index();
     let mut words = column![].spacing(6).width(Fill);
-    for (index, line) in lines.iter().enumerate().take(to).skip(from) {
+    if timed {
+        words = words.push(space().height(110));
+    }
+    for (index, line) in lines.iter().enumerate() {
         let active = current == Some(index);
-        words = words.push(
-            txt(line.text.as_str(), if active { 18.0 } else { 15.0 })
-                .color(if active { p().accent } else { p().muted })
-                .wrapping(text::Wrapping::Word),
-        );
+        let label = if line.text.trim().is_empty() { "♪" } else { line.text.as_str() };
+        let color = if !timed {
+            p().text
+        } else if active {
+            p().accent
+        } else {
+            p().muted
+        };
+        let t = txt(label, if active { 19.0 } else { 15.0 }).color(color).wrapping(text::Wrapping::Word);
+        if let Some(start) = line.start {
+            words = words.push(
+                button(container(t).width(Fill))
+                    .padding([4, 8])
+                    .width(Fill)
+                    .style(style::row)
+                    .on_press(Msg::SeekTo(start)),
+            );
+        } else {
+            words = words.push(container(t).padding([2, 8]).width(Fill));
+        }
+    }
+    if timed {
+        words = words.push(space().height(140));
     }
     (
-        260.0,
-        container(scrollable(container(words).padding([12, 16]).width(Fill)).style(style::scroll).height(Fill))
-            .height(260)
-            .width(Fill)
-            .style(style::card)
-            .into(),
+        320.0,
+        container(
+            scrollable(container(words).padding([12, 16]).width(Fill))
+                .id(LYRICS_SCROLL)
+                .style(style::scroll)
+                .height(Fill),
+        )
+        .height(320)
+        .width(Fill)
+        .style(style::card)
+        .into(),
     )
 }
 
@@ -1594,7 +1614,12 @@ fn sidebar<'a>(app: &'a App) -> El<'a> {
 
 fn player_bar<'a>(app: &'a App) -> El<'a> {
     let track = app.current_track();
-    let control = |glyph: char, size: f32, msg: Msg| button(icon(glyph, size)).padding(10).style(style::ghost).on_press_maybe(track.map(|_| msg));
+    let control = |glyph: char, size: f32, msg: Msg| {
+        button(container(icon(glyph, size)).center(28))
+            .padding(6)
+            .style(style::ghost)
+            .on_press_maybe(track.map(|_| msg))
+    };
     let info: El<'a> = match track {
         Some(track) => {
             let id = track.album_id.as_deref().unwrap_or(&track.id);

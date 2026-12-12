@@ -83,12 +83,18 @@ impl Player {
     /// Starts `uri` from the beginning, dropping whatever was playing.
     pub fn play(&self, uri: &str) {
         let _ = self.playbin.set_state(gst::State::Null);
+        // Drain stale EOS/Error messages from the previous stream so poll() never stops the new song.
+        while self.bus.pop().is_some() {}
         self.took_next.store(false, Ordering::SeqCst);
         *self.next.lock().unwrap() = None;
         self.playbin.set_property("uri", uri);
         let _ = self.playbin.set_state(gst::State::Playing);
         let kind = if uri.starts_with("file://") { "local" } else { "stream" };
         log_playback(&format!("play ({kind})"));
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.playbin.current_state() == gst::State::Null
     }
 
     /// The song to go to when this one ends.

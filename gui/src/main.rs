@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub const PAGE_SCROLL: &str = "page";
+pub const LYRICS_SCROLL: &str = "lyrics";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InfoTarget {
@@ -224,6 +225,7 @@ pub enum Msg {
     Previous,
     SeekDrag(f64),
     SeekCommit,
+    SeekTo(f64),
     Volume(f64),
     ToggleShuffle,
     ToggleRepeat,
@@ -528,8 +530,10 @@ pub struct App {
     pub repeat: bool,
     /// The words of the song playing: its id and the lines (empty when there are none).
     pub lyrics: Option<(String, Vec<LyricLine>)>,
+    last_lyric_index: Option<usize>,
     session: String,
     last_report: Instant,
+    last_slow_tick: Instant,
 
     pub ipod: IpodState,
     theme_stamp: Option<SystemTime>,
@@ -646,8 +650,10 @@ impl App {
             shuffle: false,
             repeat: false,
             lyrics: None,
+            last_lyric_index: None,
             session: String::new(),
             last_report: Instant::now(),
+            last_slow_tick: Instant::now(),
             ipod: IpodState {
                 selection: Selection::load(),
                 snooze: SnoozeStore::load(),
@@ -671,7 +677,15 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        let tick = if self.playing || self.ipod.running || self.dr.running { 500 } else { 2000 };
+        let tick = if self.playing && self.page == Page::NowPlaying {
+            100
+        } else if self.playing {
+            150
+        } else if self.ipod.running || self.dr.running {
+            350
+        } else {
+            1500
+        };
         Subscription::batch([
             iced::time::every(Duration::from_millis(tick)).map(|_| Msg::Tick),
             iced::event::listen_with(|event, status, _| match event {
@@ -943,11 +957,13 @@ impl App {
                 tasks.push(self.request_cover_color(id));
             }
             Page::NowPlaying => {
+                self.last_lyric_index = None;
                 if let Some(track) = self.current_track().cloned() {
                     let cid = track.album_id.clone().unwrap_or_else(|| track.id.clone());
                     tasks.push(self.request_cover_color(cid));
                     tasks.push(self.fetch_item_info(&InfoTarget::Track(track.id)));
                 }
+                tasks.push(self.sync_lyrics_scroll());
             }
             Page::Info(target) => {
                 tasks.push(self.fetch_item_info(&target));
@@ -1099,9 +1115,36 @@ impl App {
         Task::perform(async move { (id.clone(), api.lyrics(&id).await.unwrap_or_default()) }, |(id, lines)| Msg::Lyrics(id, lines))
     }
 
+    /// Active synced lyric line index with a +0.2s lead matching Ampfin iOS/Mac (`NowPlayingFullView.swift`).
+    pub fn current_lyric_index(&self) -> Option<usize> {
+        let track = self.current_track()?;
+        let (id, lines) = self.lyrics.as_ref()?;
+        if id != &track.id || !lines.iter().any(|l| l.start.is_some()) {
+            return None;
+        }
+        let pos = self.seeking.unwrap_or(self.position) + 0.2;
+        lines.iter().rposition(|l| l.start.is_some_and(|start| start <= pos))
+    }
+
+    fn sync_lyrics_scroll(&mut self) -> Task<Msg> {
+        if self.page != Page::NowPlaying {
+            return Task::none();
+        }
+        let idx = self.current_lyric_index();
+        if idx == self.last_lyric_index {
+            return Task::none();
+        }
+        self.last_lyric_index = idx;
+        let Some(idx) = idx else { return Task::none() };
+        // Each lyric line row in `lyrics_block` is ~36px tall with 110px top padding inside a 320px box.
+        let target_y = (idx as f32 * 36.0 - 20.0).max(0.0);
+        operation::scroll_to(LYRICS_SCROLL, scrollable::AbsoluteOffset { x: None, y: Some(target_y) })
+    }
+
     fn announce(&mut self) -> Task<Msg> {
         let Some(track) = self.current_track().cloned() else { return Task::none() };
         self.position = 0.0;
+        self.last_lyric_index = None;
         self.last_report = Instant::now();
         self.session = format!("{}-{}", track.id, self.ticks);
 
@@ -1198,7 +1241,11 @@ impl App {
     }
 
     fn toggle_play(&mut self) -> Task<Msg> {
-        let Some(track) = self.current_track().cloned() else { return Task::none() };
+        let Some(index) = self.current else { return Task::none() };
+        let Some(track) = self.queue.get(index).cloned() else { return Task::none() };
+        if !self.playing && self.player.as_ref().is_some_and(|p| p.is_stopped()) {
+            return self.start(index);
+        }
         self.playing = !self.playing;
         if let Some(player) = &self.player {
             if self.playing {
@@ -1235,10 +1282,12 @@ impl App {
             player.seek(seconds);
         }
         self.position = seconds;
+        self.last_lyric_index = None;
         if let Some(mpris) = &self.mpris {
             mpris.send(mpris::Update::Seeked(seconds));
         }
-        self.report(1, track.id, seconds, !self.playing)
+        let scroll = self.sync_lyrics_scroll();
+        Task::batch([self.report(1, track.id, seconds, !self.playing), scroll])
     }
 
     /// The queue ran out.
@@ -1283,6 +1332,7 @@ impl App {
                 if let Some(mpris) = &self.mpris {
                     mpris.send(mpris::Update::Position(position));
                 }
+                tasks.push(self.sync_lyrics_scroll());
             }
             if self.last_report.elapsed() > Duration::from_secs(10) {
                 self.last_report = Instant::now();
@@ -1291,8 +1341,9 @@ impl App {
                 }
             }
         }
-        // Slow chores: the iPod being plugged in or out, a theme change.
-        if self.ticks % 4 == 0 || !self.playing {
+        // Slow chores (~every 2s): the iPod being plugged in or out, a theme change.
+        if self.last_slow_tick.elapsed() >= Duration::from_secs(2) {
+            self.last_slow_tick = Instant::now();
             if !self.ipod.running {
                 self.refresh_ipod();
             }
@@ -2078,6 +2129,8 @@ impl App {
             Msg::Lyrics(id, lines) => {
                 if self.current_track().is_some_and(|t| t.id == id) {
                     self.lyrics = Some((id, lines));
+                    self.last_lyric_index = None;
+                    return self.sync_lyrics_scroll();
                 }
             }
             Msg::ItemDetailsLoaded(id, result) => {
@@ -2267,6 +2320,7 @@ impl App {
                     return self.seek(seconds);
                 }
             }
+            Msg::SeekTo(seconds) => return self.seek(seconds),
             Msg::Volume(volume) => {
                 self.config.volume = volume;
                 if let Some(player) = &self.player {
@@ -2635,12 +2689,9 @@ impl App {
                 }
                 use iced::keyboard::key::Named;
                 use iced::keyboard::Key;
+                // Note: hardware MediaPlay/Pause/Next/Prev keys are handled globally via MPRIS;
+                // handling them here too would cause a double-toggle when the window is focused.
                 match key {
-                    Key::Named(Named::MediaPlayPause) | Key::Named(Named::MediaPlay) | Key::Named(Named::MediaPause) => {
-                        return self.toggle_play();
-                    }
-                    Key::Named(Named::MediaTrackNext) => return self.next(),
-                    Key::Named(Named::MediaTrackPrevious) => return self.previous(),
                     Key::Named(Named::Space) if ignored && self.current_track().is_some() => return self.toggle_play(),
                     Key::Named(Named::ArrowLeft) if modifiers.alt() => return self.update(Msg::Back),
                     Key::Named(Named::ArrowLeft) if modifiers.control() => return self.previous(),

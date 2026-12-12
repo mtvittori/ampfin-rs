@@ -404,16 +404,30 @@ impl Library {
     pub fn favorite_albums(&self) -> Vec<&AlbumItem> {
         self.albums.iter().filter(|a| self.favorites.albums.contains(&a.id)).collect()
     }
+
+    /// Rebuilds the artist index in-place with updated merge rules, keeping tracks, albums,
+    /// playlists and favorites intact.
+    pub fn with_rules(&self, rules: MergeRules) -> Library {
+        rules.save();
+        let mut rebuilt = Library::new(
+            self.tracks.clone(),
+            self.albums.clone(),
+            self.raw_artists.clone(),
+            rules,
+            self.favorites.clone(),
+        );
+        rebuilt.playlists = self.playlists.clone();
+        if let Ok(native) = self.native_tracks.lock() {
+            if let Ok(mut dst) = rebuilt.native_tracks.lock() {
+                *dst = native.clone();
+            }
+        }
+        rebuilt
+    }
 }
 
 fn apply_backup(backup: &AppBackup, rules: &mut MergeRules, favorites: &mut Favorites) {
-    if let Some(on) = backup.auto_merge_duplicates {
-        rules.auto_merge_duplicates = on;
-    }
-    if let Some(on) = backup.split_credits {
-        rules.split_credits = on;
-    }
-    rules.manual = backup.manual_merges.iter().cloned().collect();
+    rules.apply_server_backup(backup.auto_merge_duplicates, backup.split_credits, &backup.manual_merges);
     favorites.albums = backup.favorite_albums.iter().cloned().collect();
     favorites.tracks = backup.favorite_tracks.iter().cloned().collect();
 }

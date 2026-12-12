@@ -1,6 +1,8 @@
-//! Playback through GStreamer's playbin: streams the original file from Jellyfin (with the
-//! Authorization header the server wants) and moves to the next song without a gap.
+//! Playback through GStreamer's playbin: streams from Jellyfin (with the Authorization header
+//! the server wants) or local offline/cached `file://` paths, supports 10-band EQ via
+//! `equalizer-10bands`, reliable seeking, and gapless playback.
 
+use ampfin_core::stats::log_playback;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,7 @@ pub enum Event {
 
 pub struct Player {
     playbin: gst::Element,
+    eq: Option<gst::Element>,
     bus: gst::Bus,
     auth: Arc<Mutex<String>>,
     /// The URL playbin takes when the current song is about to end.
@@ -30,6 +33,13 @@ impl Player {
         let playbin = gst::ElementFactory::make("playbin").build().map_err(|e| e.to_string())?;
         // Audio only: an embedded cover is a video stream and would open a window.
         playbin.set_property_from_str("flags", "audio+soft-volume");
+
+        // Attach 10-band equalizer audio-filter when gst-plugins-good provides it.
+        let eq = gst::ElementFactory::make("equalizer-10bands").build().ok();
+        if let Some(ref eq_el) = eq {
+            playbin.set_property("audio-filter", eq_el);
+        }
+
         let bus = playbin.bus().ok_or("playbin senza bus")?;
         let auth = Arc::new(Mutex::new(String::new()));
         let next: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -54,11 +64,20 @@ impl Player {
             }
             None
         });
-        Ok(Player { playbin, bus, auth, next, took_next })
+        Ok(Player { playbin, eq, bus, auth, next, took_next })
     }
 
     pub fn set_auth(&self, header: &str) {
         *self.auth.lock().unwrap() = header.to_string();
+    }
+
+    /// Applies 10-band EQ gains (dB, -12..+12) live without interrupting playback.
+    pub fn set_eq(&self, gains: [f64; 10]) {
+        let Some(eq) = &self.eq else { return };
+        for (i, g) in gains.iter().enumerate() {
+            let prop = format!("band{i}");
+            eq.set_property(&prop, g.clamp(-12.0, 12.0));
+        }
     }
 
     /// Starts `uri` from the beginning, dropping whatever was playing.
@@ -68,6 +87,8 @@ impl Player {
         *self.next.lock().unwrap() = None;
         self.playbin.set_property("uri", uri);
         let _ = self.playbin.set_state(gst::State::Playing);
+        let kind = if uri.starts_with("file://") { "local" } else { "stream" };
+        log_playback(&format!("play ({kind})"));
     }
 
     /// The song to go to when this one ends.
@@ -91,9 +112,12 @@ impl Player {
         self.took_next.store(false, Ordering::SeqCst);
     }
 
+    /// Seeks accurately first, falling back to key-unit seek if a stream rejects accurate seek.
     pub fn seek(&self, seconds: f64) {
         let position = gst::ClockTime::from_mseconds((seconds.max(0.0) * 1000.0) as u64);
-        let _ = self.playbin.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, position);
+        if self.playbin.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position).is_err() {
+            let _ = self.playbin.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, position);
+        }
     }
 
     pub fn position(&self) -> Option<f64> {
@@ -109,10 +133,18 @@ impl Player {
         let mut events = Vec::new();
         while let Some(message) = self.bus.pop() {
             match message.view() {
-                gst::MessageView::Eos(_) => events.push(Event::Ended),
-                gst::MessageView::Error(e) => events.push(Event::Error(e.error().to_string())),
+                gst::MessageView::Eos(_) => {
+                    log_playback("eos");
+                    events.push(Event::Ended);
+                }
+                gst::MessageView::Error(e) => {
+                    let msg = e.error().to_string();
+                    log_playback(&format!("error: {msg}"));
+                    events.push(Event::Error(msg));
+                }
                 gst::MessageView::StreamStart(_) => {
                     if self.took_next.swap(false, Ordering::SeqCst) {
+                        log_playback("gapless advance");
                         events.push(Event::Advanced);
                     }
                 }

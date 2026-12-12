@@ -254,3 +254,38 @@ pub fn scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     style.horizontal_rail = rail(style.horizontal_rail);
     style
 }
+
+/// Subtle album-color tinted page background (respects current Omarchy dark/light theme).
+pub fn tinted_bg(tint: Option<(f32, f32, f32)>) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let p = p();
+        let bg = match tint {
+            Some((r, g, b)) => {
+                let c = Color { r, g, b, a: 1.0 };
+                let dark = 0.2126 * p.bg.r + 0.7152 * p.bg.g + 0.0722 * p.bg.b < 0.5;
+                mix(p.bg, c, if dark { 0.22 } else { 0.14 })
+            }
+            None => p.bg,
+        };
+        container::Style { background: Some(Background::Color(bg)), ..container::Style::default() }
+    }
+}
+
+/// Rounded colored pill badge (used for DR12, format tags, rank deltas, offline tag).
+pub fn badge(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(fg),
+        border: Border { radius: 6.0.into(), ..Border::default() },
+        ..container::Style::default()
+    }
+}
+
+/// Solid bar fill for stats charts.
+pub fn bar_fill(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border { radius: 3.0.into(), ..Border::default() },
+        ..container::Style::default()
+    }
+}

@@ -67,10 +67,30 @@ pub struct Config {
     pub disabled_libraries: Vec<String>,
     #[serde(default = "default_volume")]
     pub volume: f64,
+    #[serde(default)]
+    pub quality: crate::info::StreamQuality,
+    #[serde(default)]
+    pub eq: crate::eq::EqConfig,
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    #[serde(default = "default_true")]
+    pub album_color_bg: bool,
+    #[serde(default = "default_true")]
+    pub dr_player_badge: bool,
+    #[serde(default)]
+    pub dr_badge_style: crate::dr::DrBadgeStyle,
+    #[serde(default)]
+    pub song_cache: crate::cache::SongCacheConfig,
+    #[serde(default = "default_true")]
+    pub ipod_skip_duplicates: bool,
 }
 
 fn default_volume() -> f64 {
     1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Config {
@@ -85,6 +105,10 @@ impl Config {
             .unwrap_or_default();
         if config.volume <= 0.0 && config.server_url.is_empty() {
             config.volume = 1.0;
+            config.notifications = true;
+            config.album_color_bg = true;
+            config.dr_player_badge = true;
+            config.ipod_skip_duplicates = true;
         }
         if config.device_id.is_empty() {
             config.device_id = new_device_id();

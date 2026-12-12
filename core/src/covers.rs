@@ -164,6 +164,45 @@ pub fn to_jpeg(data: &[u8], max: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Extracts a pleasant dominant RGB tint (0.0..=1.0) from a cached cover image for
+/// `AlbumColorBackground`-style subtle page tinting.
+pub fn dominant_rgb(path: &std::path::Path) -> Option<(f32, f32, f32)> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let small = img.resize_exact(12, 12, image::imageops::FilterType::Triangle).to_rgb8();
+    let mut sum_r = 0.0f64;
+    let mut sum_g = 0.0f64;
+    let mut sum_b = 0.0f64;
+    let mut weight_sum = 0.0f64;
+    for px in small.pixels() {
+        let r = px[0] as f64 / 255.0;
+        let g = px[1] as f64 / 255.0;
+        let b = px[2] as f64 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // Weight colorful mid-tone pixels higher, still keeping a small base weight for monochrome covers.
+        let w = 0.1 + sat * sat * (1.0 - (lum - 0.5).abs() * 1.4).max(0.15);
+        sum_r += r * w;
+        sum_g += g * w;
+        sum_b += b * w;
+        weight_sum += w;
+    }
+    if weight_sum <= 0.0 {
+        return None;
+    }
+    let mut r = (sum_r / weight_sum) as f32;
+    let mut g = (sum_g / weight_sum) as f32;
+    let mut b = (sum_b / weight_sum) as f32;
+    // Gentle 1.25x saturation boost like AlbumColorBackground.swift
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    r = (luma + (r - luma) * 1.25).clamp(0.0, 1.0);
+    g = (luma + (g - luma) * 1.25).clamp(0.0, 1.0);
+    b = (luma + (b - luma) * 1.25).clamp(0.0, 1.0);
+    Some((r, g, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

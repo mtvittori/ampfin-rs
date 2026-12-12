@@ -358,6 +358,10 @@ impl Api {
         format!("{}/Audio/{item_id}/stream?static=true", self.server)
     }
 
+    pub fn stream_url_for_quality(&self, item_id: &str, quality: crate::info::StreamQuality) -> String {
+        format!("{}{}", self.server, quality.stream_path(item_id))
+    }
+
     pub fn image_url(&self, item_id: &str, size: u32) -> String {
         format!("{}/Items/{item_id}/Images/Primary?maxHeight={size}&maxWidth={size}&quality=90&format=Jpg", self.server)
     }
@@ -368,6 +372,88 @@ impl Api {
             return Err(ApiError::Status(response.status().as_u16()));
         }
         Ok(response.bytes().await?.to_vec())
+    }
+
+    pub async fn user_image(&self, size: u32) -> ApiResult<Vec<u8>> {
+        let url = format!(
+            "{}/Users/{}/Images/Primary?maxWidth={size}&maxHeight={size}&quality=90&format=Jpg",
+            self.server, self.user_id
+        );
+        let response = self.get_request(&url).send().await?;
+        if !response.status().is_success() {
+            return Err(ApiError::Status(response.status().as_u16()));
+        }
+        Ok(response.bytes().await?.to_vec())
+    }
+
+    /// Full raw JSON for a single track or album (`ItemInfoSheet`).
+    pub async fn fetch_item_details(&self, item_id: &str) -> ApiResult<serde_json::Value> {
+        self.get_json(&format!("/Users/{}/Items/{item_id}", self.user_id)).await
+    }
+
+    /// Jellyfin Instant Mix seeded by a track, album, or artist.
+    pub async fn fetch_instant_mix(&self, item_id: &str, limit: usize) -> ApiResult<Vec<AudioItem>> {
+        self.items(&format!(
+            "/Items/{item_id}/InstantMix?userId={}&limit={limit}&Fields={TRACK_FIELDS}",
+            self.user_id
+        ))
+        .await
+    }
+
+    /// Fetches arbitrary items by ID in 100-item chunks (used by Playback Reporting stats).
+    pub async fn fetch_items(&self, ids: &[String]) -> ApiResult<Vec<AudioItem>> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(100) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let joined = chunk.join(",");
+            let list: Vec<AudioItem> = self
+                .items(&format!(
+                    "/Users/{}/Items?Ids={joined}&Fields={TRACK_FIELDS}&EnableUserData=true",
+                    self.user_id
+                ))
+                .await?;
+            out.extend(list);
+        }
+        Ok(out)
+    }
+
+    /// Queries the optional Jellyfin Playback Reporting plugin SQL endpoint.
+    pub async fn playback_reporting_rows(&self, sql: &str) -> ApiResult<Vec<Vec<String>>> {
+        let response = self
+            .http
+            .post(format!("{}/user_usage_stats/submit_custom_query", self.server))
+            .header("Authorization", self.auth_header())
+            .json(&serde_json::json!({
+                "CustomQueryString": sql,
+                "ReplaceUserId": false,
+            }))
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(ApiError::Status(response.status().as_u16()));
+        }
+        let json: serde_json::Value = response.json().await.map_err(|e| ApiError::Decode(e.to_string()))?;
+        let Some(arr) = json["results"].as_array() else {
+            return Err(ApiError::Decode("campo 'results' mancante".into()));
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|row| {
+                row.as_array().map(|cols| {
+                    cols.iter()
+                        .map(|c| match c {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::Null => String::new(),
+                            other => other.to_string(),
+                        })
+                        .collect()
+                })
+            })
+            .collect())
     }
 
     // MARK: Covers
@@ -432,9 +518,9 @@ impl Api {
         Ok(())
     }
 
-    /// The original file of a song into `destination`. Returns its size and MIME type.
-    pub async fn download_original(&self, item_id: &str, destination: &Path) -> ApiResult<(u64, Option<String>)> {
-        let response = self.get_request(&self.stream_url(item_id)).send().await?;
+    /// Downloads an authenticated URL directly into `destination`. Returns size and MIME type.
+    pub async fn download_url(&self, url: &str, destination: &Path) -> ApiResult<(u64, Option<String>)> {
+        let response = self.get_request(url).send().await?;
         if !response.status().is_success() {
             return Err(ApiError::Status(response.status().as_u16()));
         }
@@ -454,6 +540,11 @@ impl Api {
         }
         file.flush().await.map_err(io)?;
         Ok((size, mime))
+    }
+
+    /// The original file of a song into `destination`. Returns its size and MIME type.
+    pub async fn download_original(&self, item_id: &str, destination: &Path) -> ApiResult<(u64, Option<String>)> {
+        self.download_url(&self.stream_url(item_id), destination).await
     }
 
     // MARK: Playback reports
@@ -546,6 +637,82 @@ impl Api {
                 .map(|d| d.iter().filter_map(|(k, v)| Some((k.clone(), v.as_string()?.to_string()))).collect())
                 .unwrap_or_default(),
         }))
+    }
+
+    // MARK: DR Sync (`DisplayPreferences/amplifin-dr`)
+
+    /// Reads Base64 binary DR chunks and timestamp from `DisplayPreferences/amplifin-dr`.
+    pub async fn load_dr_chunks(&self) -> ApiResult<Option<(Vec<String>, f64)>> {
+        let prefs: serde_json::Value = self
+            .get_json(&format!("/DisplayPreferences/amplifin-dr?userId={}&client=amplifin", self.user_id))
+            .await?;
+        let Some(custom) = prefs["CustomPrefs"].as_object() else {
+            return Ok(None);
+        };
+        let count: usize = custom
+            .get("drCount")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if count == 0 {
+            return Ok(None);
+        }
+        let mut chunks = Vec::with_capacity(count);
+        for i in 0..count {
+            if let Some(s) = custom.get(&format!("dr{i}")).and_then(|v| v.as_str()) {
+                chunks.push(s.to_string());
+            }
+        }
+        let date: f64 = custom
+            .get("drDate")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        Ok(Some((chunks, date)))
+    }
+
+    /// Saves Base64 binary DR chunks to `DisplayPreferences/amplifin-dr`, preserving unrelated keys.
+    pub async fn save_dr_chunks(&self, chunks: &[String], date: f64) -> ApiResult<()> {
+        let endpoint = format!("/DisplayPreferences/amplifin-dr?userId={}&client=amplifin", self.user_id);
+        let mut prefs: serde_json::Value = self.get_json(&endpoint).await.unwrap_or_else(|_| {
+            serde_json::json!({
+                "Id": "amplifin-dr",
+                "Client": "amplifin",
+                "CustomPrefs": {}
+            })
+        });
+        let custom = prefs
+            .as_object_mut()
+            .ok_or_else(|| ApiError::Decode("DisplayPreferences non valido".into()))?
+            .entry("CustomPrefs")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = custom.as_object_mut() {
+            // Remove stale dr<digits> keys
+            let stale: Vec<String> = map
+                .keys()
+                .filter(|k| k.starts_with("dr") && k.len() > 2 && k[2..].bytes().all(|b| b.is_ascii_digit()))
+                .cloned()
+                .collect();
+            for k in stale {
+                map.remove(&k);
+            }
+            for (i, chunk) in chunks.iter().enumerate() {
+                map.insert(format!("dr{i}"), serde_json::Value::String(chunk.clone()));
+            }
+            map.insert("drCount".into(), serde_json::Value::String(chunks.len().to_string()));
+            map.insert("drDate".into(), serde_json::Value::String(format!("{date:.0}")));
+        }
+        let response = self
+            .http
+            .post(format!("{}{}", self.server, endpoint))
+            .header("Authorization", self.auth_header())
+            .json(&prefs)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(ApiError::Status(response.status().as_u16()));
+        }
+        Ok(())
     }
 }
 

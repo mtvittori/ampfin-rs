@@ -2,6 +2,7 @@
 //! app's sync: same folders, same file names and the same manifest
 //! (`/Musica/.ampfin-ipod.json`), so the iPod can be synced from either machine.
 
+pub mod check;
 pub mod convert;
 pub mod paths;
 pub mod sync;

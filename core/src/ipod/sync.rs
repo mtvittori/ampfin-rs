@@ -308,8 +308,26 @@ fn needs_redo(format: Format, old_format: &str, track: &Track) -> bool {
 }
 
 pub fn make_plan(volume: &Path, manifest: &Manifest, tracks: &[Track], format: Format, remove_unselected: bool) -> Plan {
+    make_plan_with_matches(volume, manifest, tracks, format, remove_unselected, &HashMap::new(), false, false)
+}
+
+pub fn make_plan_with_matches(
+    volume: &Path,
+    manifest: &Manifest,
+    tracks: &[Track],
+    format: Format,
+    remove_unselected: bool,
+    user_matches: &HashMap<String, String>,
+    skip_duplicates: bool,
+    heal_duplicates: bool,
+) -> Plan {
     let mut seen = HashSet::new();
-    let unique: Vec<Track> = tracks.iter().filter(|t| seen.insert(t.id.clone())).cloned().collect();
+    let unique: Vec<Track> = tracks
+        .iter()
+        .filter(|t| seen.insert(t.id.clone()))
+        .filter(|t| !((skip_duplicates || heal_duplicates) && user_matches.contains_key(&t.id)))
+        .cloned()
+        .collect();
     let planned = paths::plan(&unique, format);
     let wanted: HashSet<&str> = planned.iter().map(|(t, _)| t.id.as_str()).collect();
     let mut plan = Plan::default();
@@ -318,6 +336,14 @@ pub fn make_plan(volume: &Path, manifest: &Manifest, tracks: &[Track], format: F
     unselected.sort_by(|a, b| a.1.path.cmp(&b.1.path));
     if remove_unselected {
         plan.removals = unselected;
+    } else if heal_duplicates {
+        for (id, item) in unselected {
+            if user_matches.contains_key(&id) {
+                plan.removals.push((id, item));
+            } else {
+                plan.kept += 1;
+            }
+        }
     } else {
         plan.kept = unselected.len();
     }
@@ -645,7 +671,7 @@ impl Worker<'_> {
 
     /// `/Playlists/<Name>.m3u8` for every playlist of the job. The ones written before and no
     /// longer wanted go, when `remove_old` is on.
-    async fn write_playlists(&self, job: &Job, remove_old: bool, summary: &mut Summary) {
+    async fn write_playlists(&self, job: &Job, remove_old: bool, user_matches: &HashMap<String, String>, summary: &mut Summary) {
         let by_id: HashMap<&str, &Track> = job.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
         let mut manifest = self.manifest.lock().await;
         let old: Vec<String> = manifest.playlists.clone();
@@ -671,8 +697,11 @@ impl Worker<'_> {
             }
             let mut text = String::from("#EXTM3U\n");
             for id in &playlist.track_ids {
-                let (Some(item), Some(track)) = (manifest.items.get(id), by_id.get(id.as_str())) else { continue };
-                text.push_str(&format!("#EXTINF:{},{} - {}\n{}\n", track.duration.round() as i64, track.artist, track.title, item.path));
+                let Some(track) = by_id.get(id.as_str()) else { continue };
+                let Some(file_path) = manifest.items.get(id).map(|i| i.path.as_str()).or_else(|| user_matches.get(id).map(String::as_str)) else {
+                    continue;
+                };
+                text.push_str(&format!("#EXTINF:{},{} - {}\n{}\n", track.duration.round() as i64, track.artist, track.title, file_path));
             }
             match std::fs::write(self.file(&path), text) {
                 Ok(()) => written.push(path),
@@ -730,6 +759,23 @@ pub async fn run(
     cancel: Arc<AtomicBool>,
     on_progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Summary {
+    run_with_matches(volume, api, job, format, remove_unselected, &HashMap::new(), false, false, cancel, on_progress).await
+}
+
+/// Runs the sync with optional duplicate skipping and healing against pre-existing user files.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_matches(
+    volume: &Path,
+    api: &Api,
+    job: &Job,
+    format: Format,
+    remove_unselected: bool,
+    user_matches: &HashMap<String, String>,
+    skip_duplicates: bool,
+    heal_duplicates: bool,
+    cancel: Arc<AtomicBool>,
+    on_progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Summary {
     let mut summary = Summary::default();
     if !looks_like_rockbox(volume) {
         summary.stop_reason = Some("L'iPod non è collegato.".into());
@@ -755,7 +801,7 @@ pub async fn run(
         return summary;
     }
 
-    let plan = make_plan(volume, &loaded, &job.tracks, format, remove_unselected);
+    let plan = make_plan_with_matches(volume, &loaded, &job.tracks, format, remove_unselected, user_matches, skip_duplicates, heal_duplicates);
     summary.skipped = plan.unchanged;
 
     // Does it fit? Space freed by what leaves counts.
@@ -885,7 +931,7 @@ pub async fn run(
 
     // 4. Playlists.
     worker.report(|p| *p = Progress { phase: Phase::Playlists, total: job.playlists.len(), ..Progress::default() });
-    worker.write_playlists(job, remove_unselected, &mut summary).await;
+    worker.write_playlists(job, remove_unselected, user_matches, &mut summary).await;
     if let Err(e) = worker.save().await {
         summary.errors.push(format!("Manifest: {e}"));
     }

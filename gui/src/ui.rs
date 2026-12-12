@@ -2,8 +2,11 @@
 //! are built, so a library of thousands of songs scrolls like a short one.
 
 use crate::style::{self, p};
-use crate::{candidate_path, cover_path, AlbumSort, App, IpodMsg, Msg, Page, PAGE_SCROLL};
+use crate::views;
+use crate::{candidate_path, cover_path, AlbumSort, App, InfoTarget, IpodMsg, Msg, Page, PAGE_SCROLL};
 use ampfin_core::covers::CoverCandidate;
+use ampfin_core::dr::DrBadgeStyle;
+use ampfin_core::info::{StreamQuality, TrackSort};
 use ampfin_core::ipod::{self, sync, Format, Kind, Source};
 use ampfin_core::models::*;
 use iced::widget::{
@@ -11,8 +14,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Font, Length::Fill};
 
-const SIDEBAR: f32 = 208.0;
-const PAD: f32 = 28.0;
+const SIDEBAR: f32 = 216.0;
+pub(crate) const PAD: f32 = 28.0;
 const ROW_H: f32 = 54.0;
 const HEADING_H: f32 = 58.0;
 const TILE: f32 = 164.0;
@@ -20,45 +23,48 @@ const TILE_GAP: f32 = 18.0;
 const TILE_H: f32 = TILE + 58.0;
 
 const ICONS: Font = Font::with_name("JetBrainsMono Nerd Font");
-const I_PLAY: char = '\u{f04b}';
+pub(crate) const I_PLAY: char = '\u{f04b}';
 const I_PAUSE: char = '\u{f04c}';
 const I_NEXT: char = '\u{f051}';
 const I_PREV: char = '\u{f048}';
-const I_SHUFFLE: char = '\u{f074}';
+pub(crate) const I_SHUFFLE: char = '\u{f074}';
 const I_REPEAT: char = '\u{f01e}';
 const I_BACK: char = '\u{f053}';
 const I_VOLUME: char = '\u{f028}';
-const I_CLOSE: char = '\u{f00d}';
-const I_CHECK: char = '\u{f00c}';
-const I_PLUS: char = '\u{f067}';
+pub(crate) const I_CLOSE: char = '\u{f00d}';
+pub(crate) const I_CHECK: char = '\u{f00c}';
+pub(crate) const I_PLUS: char = '\u{f067}';
 const I_HEART: char = '\u{f004}';
 const I_HEART_EMPTY: char = '\u{f08a}';
 const I_UP: char = '\u{f077}';
 const I_DOWN: char = '\u{f078}';
-const I_TRASH: char = '\u{f1f8}';
+pub(crate) const I_TRASH: char = '\u{f1f8}';
 const I_LIST: char = '\u{f0cb}';
 const I_IMAGE: char = '\u{f03e}';
+pub(crate) const I_INFO: char = '\u{f05a}';
+pub(crate) const I_EQ: char = '\u{f1de}';
+pub(crate) const I_DOWNLOAD: char = '\u{f019}';
 
-type El<'a> = Element<'a, Msg>;
+pub(crate) type El<'a> = Element<'a, Msg>;
 
-fn txt<'a>(content: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
+pub(crate) fn txt<'a>(content: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
     text(content).size(size).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)
 }
 
-fn muted<'a>(content: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
+pub(crate) fn muted<'a>(content: impl text::IntoFragment<'a>, size: f32) -> text::Text<'a> {
     txt(content, size).color(p().muted)
 }
 
-fn icon<'a>(glyph: char, size: f32) -> text::Text<'a> {
+pub(crate) fn icon<'a>(glyph: char, size: f32) -> text::Text<'a> {
     text(glyph.to_string()).font(ICONS).size(size)
 }
 
 /// One line that is cut where its space ends.
-fn clipped<'a>(content: text::Text<'a>) -> El<'a> {
+pub(crate) fn clipped<'a>(content: text::Text<'a>) -> El<'a> {
     container(content).width(Fill).clip(true).into()
 }
 
-fn duration_text(seconds: f64) -> String {
+pub(crate) fn duration_text(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -67,13 +73,13 @@ fn duration_text(seconds: f64) -> String {
     }
 }
 
-fn initial(name: &str) -> String {
+pub(crate) fn initial(name: &str) -> String {
     name.trim().chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "#".into())
 }
 
 /// The image of an album or artist, or a colored tile with its initial while it loads or
 /// when there is none.
-fn cover<'a>(app: &App, id: &str, name: &str, size: f32) -> El<'a> {
+pub(crate) fn cover<'a>(app: &App, id: &str, name: &str, size: f32) -> El<'a> {
     if app.covers.contains(id) {
         // A cover changed here has the same file name: the picture kept in memory is new.
         let handle = app.cover_fresh.get(id).cloned().unwrap_or_else(|| image::Handle::from_path(cover_path(id)));
@@ -92,7 +98,7 @@ fn cover<'a>(app: &App, id: &str, name: &str, size: f32) -> El<'a> {
     sensor(tile).on_show(move |_| Msg::NeedCover(id.clone())).into()
 }
 
-fn pill<'a>(label: El<'a>, msg: Option<Msg>, main: bool) -> El<'a> {
+pub(crate) fn pill<'a>(label: El<'a>, msg: Option<Msg>, main: bool) -> El<'a> {
     let b = button(label).padding([8, 18]).on_press_maybe(msg);
     if main {
         b.style(style::primary).into()
@@ -108,7 +114,7 @@ fn ipod_toggle<'a>(app: &App, kind: Kind, id: &str, name: &str, owner: Option<&'
     pill(label.into(), Some(Msg::Ipod(IpodMsg::Toggle(kind, id.to_string(), name.to_string(), owner))), on)
 }
 
-fn play_buttons<'a>(enabled: bool) -> iced::widget::Row<'a, Msg> {
+pub(crate) fn play_buttons<'a>(enabled: bool) -> iced::widget::Row<'a, Msg> {
     row![
         pill(
             row![icon(I_PLAY, 12.0), txt("Riproduci", 14.0)].spacing(8).align_y(Alignment::Center).into(),
@@ -182,7 +188,7 @@ fn artist_tile<'a>(app: &App, artist: &'a ArtistItem) -> El<'a> {
         .into()
 }
 
-fn song_row<'a>(app: &App, track: &'a AudioItem, numbered: bool, press: Msg, extra: Option<El<'a>>) -> El<'a> {
+pub(crate) fn song_row<'a>(app: &App, track: &'a AudioItem, numbered: bool, press: Msg, extra: Option<El<'a>>) -> El<'a> {
     let now = app.current_track().is_some_and(|t| t.id == track.id);
     let lead: El<'a> = if numbered {
         container(muted(track.index_number.map(|n| n.to_string()).unwrap_or_default(), 14.0)).center_x(40).into()
@@ -197,24 +203,45 @@ fn song_row<'a>(app: &App, track: &'a AudioItem, numbered: bool, press: Msg, ext
             under = format!("{under} · {album}");
         }
     }
-    let body = button(
-        row![lead, column![clipped(title), clipped(muted(under, 12.0))].spacing(2).width(Fill), muted(duration_text(track.duration()), 13.0)]
-            .spacing(14)
-            .align_y(Alignment::Center),
-    )
-    .padding([0, 10])
-    .width(Fill)
-    .height(ROW_H)
-    .style(style::row)
-    .on_press(press);
+    let mut body_row = row![
+        lead,
+        column![clipped(title), clipped(muted(under, 12.0))].spacing(2).width(Fill),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if let Some(dr_val) = app.dr.store.song_dr(&track.id) {
+        body_row = body_row.push(views::dr_badge(dr_val, app.config.dr_badge_style));
+    }
+    body_row = body_row.push(muted(duration_text(track.duration()), 13.0));
+    let body = button(body_row)
+        .padding([0, 10])
+        .width(Fill)
+        .height(ROW_H)
+        .style(style::row)
+        .on_press(press);
+    let downloaded = app.offline.downloads.is_downloaded(&track.id);
+    let dl_btn = button(icon(if downloaded { I_CHECK } else { I_DOWNLOAD }, 12.0))
+        .padding(6)
+        .style(style::ghost_on(downloaded))
+        .on_press(if downloaded {
+            Msg::RemoveDownload(track.id.clone())
+        } else {
+            Msg::DownloadTrack(track.id.clone())
+        });
     let mut actions = row![
         heart_button(app, &track.id),
+        dl_btn,
         queue_button(&track.id),
         button(icon(I_LIST, 13.0))
             .padding(6)
             .style(style::ghost)
             .on_press(Msg::Go(Page::AddTo(track.id.clone()))),
-    ];
+        button(icon(I_INFO, 13.0))
+            .padding(6)
+            .style(style::ghost)
+            .on_press(Msg::Go(Page::Info(InfoTarget::Track(track.id.clone())))),
+    ]
+    .align_y(Alignment::Center);
     if let Some(extra) = extra {
         actions = actions.push(extra);
     }
@@ -342,7 +369,7 @@ fn track_rows<'a>(app: &'a App, numbered: bool, items: &mut Vec<Item<'a>>) {
 
 // MARK: - Pages
 
-fn header<'a>(app: &'a App, title: String, actions: Option<El<'a>>) -> El<'a> {
+pub(crate) fn header<'a>(app: &'a App, title: String, actions: Option<El<'a>>) -> El<'a> {
     let mut line = row![].spacing(14).align_y(Alignment::Center);
     if app.can_go_back() {
         line = line.push(button(icon(I_BACK, 18.0)).padding(8).style(style::ghost).on_press(Msg::Back));
@@ -366,7 +393,7 @@ fn hero<'a>(picture: El<'a>, lines: Vec<El<'a>>, buttons: El<'a>) -> Item<'a> {
     Item::Custom(232.0, row![picture, info].spacing(24).align_y(Alignment::End).into())
 }
 
-/// The words of the song playing: the line being sung in the middle, the ones around it.
+/// The words of the song playing inside a dedicated scrollable container so long wrapped lines never overflow.
 fn lyrics_block<'a>(app: &'a App) -> (f32, El<'a>) {
     let waiting = |text: &'a str| (44.0, container(muted(text, 14.0)).padding([8, 0]).into());
     let Some((id, lines)) = &app.lyrics else {
@@ -385,18 +412,25 @@ fn lyrics_block<'a>(app: &'a App) -> (f32, El<'a>) {
         None
     };
     let center = current.unwrap_or(0);
-    let from = center.saturating_sub(4);
-    let to = (from + 9).min(lines.len());
-    let mut words = column![].spacing(6);
+    let from = center.saturating_sub(5);
+    let to = (from + 14).min(lines.len());
+    let mut words = column![].spacing(6).width(Fill);
     for (index, line) in lines.iter().enumerate().take(to).skip(from) {
         let active = current == Some(index);
         words = words.push(
-            txt(line.text.as_str(), if active { 19.0 } else { 15.0 })
+            txt(line.text.as_str(), if active { 18.0 } else { 15.0 })
                 .color(if active { p().accent } else { p().muted })
                 .wrapping(text::Wrapping::Word),
         );
     }
-    (250.0, container(words).padding([8, 0]).height(250).into())
+    (
+        260.0,
+        container(scrollable(container(words).padding([12, 16]).width(Fill)).style(style::scroll).height(Fill))
+            .height(260)
+            .width(Fill)
+            .style(style::card)
+            .into(),
+    )
 }
 
 fn page<'a>(app: &'a App) -> El<'a> {
@@ -431,7 +465,10 @@ fn page<'a>(app: &'a App) -> El<'a> {
             } else {
                 container(txt(initial(&artist.name), 84.0)).center(200).style(style::tile_box(style::tile(&artist.name))).into()
             };
-            let buttons = play_buttons(!app.view_tracks.is_empty()).push(ipod_toggle(app, Kind::Artist, &artist.id, &artist.name, None));
+            let buttons = play_buttons(!app.view_tracks.is_empty())
+                .push(ipod_toggle(app, Kind::Artist, &artist.id, &artist.name, None))
+                .push(pill(txt("Instant Mix", 13.0).into(), Some(Msg::InstantMix(artist.id.clone())), false))
+                .push(pill(txt("Unisci artisti…", 13.0).into(), Some(Msg::MergeStartFromArtist(artist.id.clone())), false));
             items.push(hero(
                 picture,
                 vec![
@@ -477,19 +514,41 @@ fn page<'a>(app: &'a App) -> El<'a> {
             }
             facts.push(format!("{} brani", app.view_tracks.len()));
             facts.push(duration_text(total));
-            let buttons = play_buttons(!app.view_tracks.is_empty()).push(ipod_toggle(app, Kind::Album, &album.id, &album.name, None));
-            actions = Some(
-                pill(
-                    row![icon(I_IMAGE, 12.0), txt("Cambia copertina", 13.0)].spacing(8).align_y(Alignment::Center).into(),
-                    Some(Msg::Go(Page::Cover(album.id.clone()))),
+            let buttons = play_buttons(!app.view_tracks.is_empty())
+                .push(ipod_toggle(app, Kind::Album, &album.id, &album.name, None))
+                .push(pill(
+                    row![icon(I_DOWNLOAD, 12.0), txt("Scarica", 13.0)].spacing(6).align_y(Alignment::Center).into(),
+                    (!app.view_tracks.is_empty()).then_some(Msg::DownloadAlbum(album.id.clone())),
                     false,
-                ),
+                ))
+                .push(pill(
+                    txt("Misura DR", 13.0).into(),
+                    (!app.dr.running && !app.view_tracks.is_empty()).then_some(Msg::DrMeasureAlbum(album.id.clone())),
+                    false,
+                ));
+            actions = Some(
+                row![
+                    pill(
+                        row![icon(I_INFO, 12.0), txt("Info", 13.0)].spacing(6).align_y(Alignment::Center).into(),
+                        Some(Msg::Go(Page::Info(InfoTarget::Album(album.id.clone())))),
+                        false,
+                    ),
+                    pill(
+                        row![icon(I_IMAGE, 12.0), txt("Copertina", 13.0)].spacing(8).align_y(Alignment::Center).into(),
+                        Some(Msg::Go(Page::Cover(album.id.clone()))),
+                        false,
+                    ),
+                ]
+                .spacing(8)
+                .into(),
             );
-            items.push(hero(
-                cover(app, &album.id, &album.name, 200.0),
-                vec![clipped(txt(album.name.as_str(), 36.0)), artist_line, muted(facts.join(" · "), 14.0).into()],
-                buttons.into(),
-            ));
+            let mut hero_lines: Vec<El<'a>> = vec![clipped(txt(album.name.as_str(), 36.0)), artist_line];
+            let mut fact_row = row![muted(facts.join(" · "), 14.0)].spacing(10).align_y(Alignment::Center);
+            if let Some(st) = app.dr.store.album_stats(library, &album.id) {
+                fact_row = fact_row.push(views::dr_badge(st.dr, app.config.dr_badge_style));
+            }
+            hero_lines.push(fact_row.into());
+            items.push(hero(cover(app, &album.id, &album.name, 200.0), hero_lines, buttons.into()));
             items.push(Item::Custom(16.0, space().into()));
             track_rows(app, true, &mut items);
             "album".into()
@@ -556,10 +615,25 @@ fn page<'a>(app: &'a App) -> El<'a> {
             name.clone()
         }
         Page::Tracks => {
-            track_rows(app, false, &mut items);
+            if app.track_sort == TrackSort::Added {
+                for (month, indices) in TrackSort::month_sections(&app.view_tracks) {
+                    items.push(Item::Heading(month));
+                    items.extend(indices.into_iter().map(|i| Item::Track(i, false)));
+                }
+            } else {
+                track_rows(app, false, &mut items);
+            }
+            let sorts = row(TrackSort::ALL.into_iter().map(|sort| {
+                button(txt(sort.label(), 13.0))
+                    .padding([6, 12])
+                    .style(style::nav(sort == app.track_sort))
+                    .on_press(Msg::TrackSort(sort))
+                    .into()
+            }))
+            .spacing(4);
             actions = Some(
-                row![muted(format!("{} brani", app.view_tracks.len()), 13.0), play_buttons(!app.view_tracks.is_empty())]
-                    .spacing(16)
+                row![sorts, muted(format!("{} brani", app.view_tracks.len()), 13.0), play_buttons(!app.view_tracks.is_empty())]
+                    .spacing(12)
                     .align_y(Alignment::Center)
                     .into(),
             );
@@ -661,7 +735,10 @@ fn page<'a>(app: &'a App) -> El<'a> {
             match app.current_track() {
                 Some(track) => {
                     let id = track.album_id.as_deref().unwrap_or(&track.id);
-                    let mut lines: Vec<El<'a>> = vec![clipped(txt(track.name.as_str(), 36.0)), txt(app.artist_of(track), 18.0).color(p().accent).into()];
+                    let mut lines: Vec<El<'a>> = vec![
+                        clipped(txt(track.name.as_str(), 34.0)),
+                        txt(app.artist_of(track), 18.0).color(p().accent).into(),
+                    ];
                     if let Some(album_id) = &track.album_id {
                         lines.push(
                             button(muted(track.album.clone().unwrap_or_default(), 14.0))
@@ -671,11 +748,50 @@ fn page<'a>(app: &'a App) -> El<'a> {
                                 .into(),
                         );
                     }
-                    let quality = track.container_name().map(|c| c.to_uppercase()).unwrap_or_default();
-                    let mut extras = row![muted(quality, 13.0)].spacing(12).align_y(Alignment::Center);
+                    // Format & DR badges line
+                    let fmt_badge = app
+                        .item_details
+                        .get(&track.id)
+                        .and_then(|info| info.audio_badge.clone())
+                        .or_else(|| track.container_name().map(|c| c.to_uppercase()))
+                        .unwrap_or_default();
+                    let mut badges = row![].spacing(8).align_y(Alignment::Center);
+                    if !fmt_badge.is_empty() {
+                        badges = badges.push(views::tag_badge(fmt_badge));
+                    }
+                    if app.offline.downloads.is_downloaded(&track.id) {
+                        badges = badges.push(views::tag_badge("OFFLINE"));
+                    }
+                    if app.config.dr_player_badge {
+                        if let Some(song_dr) = app.dr.store.song_dr(&track.id) {
+                            badges = badges.push(views::dr_badge(song_dr, app.config.dr_badge_style));
+                        }
+                        if let Some(aid) = &track.album_id {
+                            if let Some(st) = app.dr.store.album_stats(library, aid) {
+                                badges = badges.push(muted(format!("Album DR{}", st.dr), 12.0));
+                            }
+                        }
+                    }
+                    lines.push(badges.into());
+
+                    let mut extras = row![
+                        pill(
+                            row![icon(I_INFO, 12.0), txt("Info", 13.0)].spacing(6).align_y(Alignment::Center).into(),
+                            Some(Msg::Go(Page::Info(InfoTarget::Track(track.id.clone())))),
+                            false,
+                        ),
+                        pill(
+                            row![icon(I_EQ, 12.0), txt("EQ", 13.0)].spacing(6).align_y(Alignment::Center).into(),
+                            Some(Msg::Go(Page::Equalizer)),
+                            app.config.eq.enabled,
+                        ),
+                        pill(txt("Instant Mix", 13.0).into(), Some(Msg::InstantMix(track.id.clone())), false),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
                     if let Some(album_id) = &track.album_id {
                         extras = extras.push(pill(
-                            row![icon(I_IMAGE, 12.0), txt("Copertina", 13.0)].spacing(8).align_y(Alignment::Center).into(),
+                            row![icon(I_IMAGE, 12.0), txt("Copertina", 13.0)].spacing(6).align_y(Alignment::Center).into(),
                             Some(Msg::Go(Page::Cover(album_id.clone()))),
                             false,
                         ));
@@ -694,6 +810,14 @@ fn page<'a>(app: &'a App) -> El<'a> {
             }
             "in riproduzione".into()
         }
+        Page::Mixes => return views::mixes_page(app),
+        Page::Mix(id) => return views::mix_detail_page(app, id),
+        Page::Info(target) => return views::info_page(app, target),
+        Page::Dr => return views::dr_page(app),
+        Page::Equalizer => return views::equalizer_page(app),
+        Page::Stats => return views::stats_page(app),
+        Page::Downloads => return views::downloads_page(app),
+        Page::ArtistMerge => return views::artist_merge_page(app),
         Page::Cover(_) => return cover_page(app),
         Page::AddTo(_) => return add_to_page(app),
         Page::Ipod => return column![header(app, "ipod".into(), None), ipod_page(app)].into(),
@@ -978,7 +1102,8 @@ fn cover_page<'a>(app: &'a App) -> El<'a> {
                     .size(14)
                     .style(style::input)
                     .width(Fill),
-                pill(txt("Carica", 13.0).into(), Some(Msg::CoverUpload), false),
+                pill(txt("Scegli file…", 13.0).into(), Some(Msg::CoverBrowse), false),
+                pill(txt("Carica", 13.0).into(), Some(Msg::CoverUpload), true),
             ]
             .spacing(10)
             .align_y(Alignment::Center);
@@ -999,7 +1124,7 @@ fn cover_page<'a>(app: &'a App) -> El<'a> {
 
 // MARK: - iPod
 
-fn section<'a>(title: &'a str, body: El<'a>) -> El<'a> {
+pub(crate) fn section<'a>(title: &'a str, body: El<'a>) -> El<'a> {
     column![txt(title, 22.0), container(body).padding(18).width(Fill).style(style::card)].spacing(10).into()
 }
 
@@ -1192,6 +1317,7 @@ fn ipod_page<'a>(app: &'a App) -> El<'a> {
     let content = column![
         container(device).padding(18).width(Fill).style(style::card),
         section("sincronizza", run.into()),
+        views::ipod_check_section(app),
         section("automatici", sources.into()),
         section("scelti a mano", chosen.into()),
         section("opzioni", options.into()),
@@ -1288,6 +1414,57 @@ fn settings_page<'a>(app: &'a App) -> El<'a> {
                 .on_toggle(move |on| Msg::LibraryOn(id.clone(), on)),
         );
     }
+    let audio_opts = column![
+        row![
+            txt("Qualità streaming", 15.0),
+            space().width(Fill),
+            pick_list(&StreamQuality::ALL[..], Some(app.config.quality), Msg::SetQuality).text_size(14),
+        ]
+        .align_y(Alignment::Center),
+        muted(
+            "Originale usa Direct Play; le altre opzioni richiedono transcodifica al server Jellyfin.",
+            12.0,
+        ),
+        row![
+            txt("Equalizzatore 10 bande", 15.0),
+            space().width(Fill),
+            muted(
+                if app.config.eq.enabled {
+                    format!("Attivo · {}", app.config.eq.preset.label())
+                } else {
+                    "Spento".into()
+                },
+                13.0,
+            ),
+            pill(txt("Apri EQ", 13.0).into(), Some(Msg::Go(Page::Equalizer)), false),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+
+    let look_opts = column![
+        toggler(app.config.album_color_bg)
+            .label("Sfondo tinto dai colori della copertina (In riproduzione e Album)")
+            .text_size(14)
+            .on_toggle(Msg::SetAlbumColorBg),
+        toggler(app.config.notifications)
+            .label("Notifiche desktop al cambio brano")
+            .text_size(14)
+            .on_toggle(Msg::SetNotifications),
+        toggler(app.config.dr_player_badge)
+            .label("Mostra badge Dynamic Range nel player")
+            .text_size(14)
+            .on_toggle(Msg::SetDrPlayerBadge),
+        row![
+            txt("Stile badge DR", 14.0),
+            space().width(Fill),
+            pick_list(&DrBadgeStyle::ALL[..], Some(app.config.dr_badge_style), Msg::SetDrBadgeStyle).text_size(13),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
     let counts = column![
         txt(
             format!(
@@ -1312,14 +1489,22 @@ fn settings_page<'a>(app: &'a App) -> El<'a> {
             "Unione degli artisti e preferiti arrivano dal backup dell'app su iPhone e Mac, a ogni aggiornamento.",
             12.0
         ),
-        pill(txt(if app.loading { "Aggiorno…" } else { "Aggiorna la libreria" }, 14.0).into(), (!app.loading).then_some(Msg::Refresh), false),
+        row![
+            pill(txt(if app.loading { "Aggiorno…" } else { "Aggiorna la libreria" }, 14.0).into(), (!app.loading).then_some(Msg::Refresh), false),
+            pill(txt("Gestisci unione artisti", 14.0).into(), Some(Msg::Go(Page::ArtistMerge)), false),
+            pill(txt("Offline e cache", 14.0).into(), Some(Msg::Go(Page::Downloads)), false),
+        ]
+        .spacing(10),
     ]
     .spacing(10);
     let content = column![
+        section("audio e qualità", audio_opts.into()),
+        section("aspetto e player", look_opts.into()),
         section("account", account.into()),
         section("altri utenti", others.into()),
         section("librerie musicali", libraries.into()),
         section("libreria", counts.into()),
+        space().height(24),
     ]
     .spacing(24)
     .max_width(860);
@@ -1357,8 +1542,8 @@ fn login<'a>(app: &'a App) -> El<'a> {
 fn sidebar<'a>(app: &'a App) -> El<'a> {
     let entry = |label: &'a str, page: Page| -> El<'a> {
         let selected = app.page == page;
-        button(txt(label, 16.0).color(if selected { p().accent } else { p().text }))
-            .padding([8, 14])
+        button(txt(label, 15.0).color(if selected { p().accent } else { p().text }))
+            .padding([7, 14])
             .width(Fill)
             .style(style::nav(selected))
             .on_press(Msg::Go(page))
@@ -1371,19 +1556,30 @@ fn sidebar<'a>(app: &'a App) -> El<'a> {
     } else {
         "iPod"
     };
+    let eq_label = if app.config.eq.enabled { "Equalizzatore · ON" } else { "Equalizzatore" };
+    let nav_items = column![
+        entry("Home", Page::Home),
+        entry("Mix", Page::Mixes),
+        entry("Artisti", Page::Artists),
+        entry("Album", Page::Albums),
+        entry("Brani", Page::Tracks),
+        entry("Generi", Page::Genres),
+        entry("Playlist", Page::Playlists),
+        entry("Preferiti", Page::Favorites),
+        space().height(8),
+        entry("Classifica DR", Page::Dr),
+        entry("Statistiche", Page::Stats),
+        entry("Offline / Cache", Page::Downloads),
+        entry(eq_label, Page::Equalizer),
+    ]
+    .spacing(2);
     container(
         column![
             container(txt("ampfin", 30.0)).padding(iced::Padding { top: 6.0, right: 0.0, bottom: 10.0, left: 14.0 }),
             text_input("Cerca", &app.search).on_input(Msg::Search).padding(9).size(14).style(style::input),
             space().height(8),
-            entry("Home", Page::Home),
-            entry("Artisti", Page::Artists),
-            entry("Album", Page::Albums),
-            entry("Brani", Page::Tracks),
-            entry("Generi", Page::Genres),
-            entry("Playlist", Page::Playlists),
-            entry("Preferiti", Page::Favorites),
-            space().height(Fill),
+            scrollable(nav_items).style(style::scroll).height(Fill),
+            space().height(6),
             entry(ipod_label, Page::Ipod),
             entry("Impostazioni", Page::Settings),
         ]
@@ -1425,7 +1621,7 @@ fn player_bar<'a>(app: &'a App) -> El<'a> {
     } else {
         space().width(Fill).into()
     };
-    let bar = row![
+    let mut bar = row![
         info,
         row![
             control(I_PREV, 16.0, Msg::Previous),
@@ -1436,13 +1632,20 @@ fn player_bar<'a>(app: &'a App) -> El<'a> {
         container(muted(duration_text(position), 12.0)).width(44).align_x(Alignment::End),
         seek,
         container(muted(duration_text(duration), 12.0)).width(44),
-        button(icon(I_SHUFFLE, 15.0)).padding(8).style(style::ghost_on(app.shuffle)).on_press(Msg::ToggleShuffle),
-        button(icon(I_REPEAT, 15.0)).padding(8).style(style::ghost_on(app.repeat)).on_press(Msg::ToggleRepeat),
-        icon(I_VOLUME, 15.0).color(p().muted),
-        slider(0.0..=1.0, app.config.volume, Msg::Volume).step(0.02).width(90),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+    if app.config.dr_player_badge {
+        if let Some(dr_val) = track.and_then(|t| app.dr.store.song_dr(&t.id)) {
+            bar = bar.push(views::dr_badge(dr_val, app.config.dr_badge_style));
+        }
+    }
+    bar = bar
+        .push(button(icon(I_EQ, 14.0)).padding(8).style(style::ghost_on(app.config.eq.enabled)).on_press(Msg::Go(Page::Equalizer)))
+        .push(button(icon(I_SHUFFLE, 15.0)).padding(8).style(style::ghost_on(app.shuffle)).on_press(Msg::ToggleShuffle))
+        .push(button(icon(I_REPEAT, 15.0)).padding(8).style(style::ghost_on(app.repeat)).on_press(Msg::ToggleRepeat))
+        .push(icon(I_VOLUME, 15.0).color(p().muted))
+        .push(slider(0.0..=1.0, app.config.volume, Msg::Volume).step(0.02).width(90));
     container(bar).padding([0, 18]).height(84).width(Fill).align_y(Alignment::Center).style(style::panel).into()
 }
 
@@ -1450,7 +1653,8 @@ pub fn view(app: &App) -> El<'_> {
     if !app.logged_in() {
         return login(app);
     }
-    let mut main = column![row![sidebar(app), page(app)].height(Fill)];
+    let page_box = container(page(app)).width(Fill).height(Fill).style(style::tinted_bg(app.active_bg_tint()));
+    let mut main = column![row![sidebar(app), page_box].height(Fill)];
     if let Some(error) = &app.error {
         main = main.push(
             container(

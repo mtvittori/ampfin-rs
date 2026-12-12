@@ -1,17 +1,28 @@
-//! Ampfin for Omarchy: a Jellyfin music player with the iPod sync of the Mac app.
-//! This file holds the state and what every message does; `ui.rs` draws it.
+//! Ampfin for Omarchy: a Jellyfin music player with full feature parity with Ampfin iOS/Mac:
+//! DR meter & sync, 10-band EQ, manual artist merge, scrobble stats, daily mixes, offline
+//! downloads & smart replay cache, detailed item info, streaming quality, and Rockbox iPod
+//! sync + library check.
 
+mod desktop;
 mod mpris;
 mod player;
 mod style;
 mod ui;
+mod views;
 
 use ampfin_core::api::{self, Accounts, Api};
+use ampfin_core::cache::{self, DownloadStore, SongCache};
 use ampfin_core::config::{self, Config};
 use ampfin_core::covers::{self, CoverCandidate};
+use ampfin_core::dr::{self, DrBadgeStyle, DrImportSummary, DrStore, DrSyncSummary};
+use ampfin_core::eq::EqPreset;
+use ampfin_core::info::{self, ItemInfo, StreamQuality, TrackSort};
+use ampfin_core::ipod::check::{self as ipod_check, IpodLibraryReport, SnoozeStore};
 use ampfin_core::ipod::{self, sync, Format, Kind, Manifest, Selection, Source, Volume};
 use ampfin_core::library::{GenreCount, Library};
+use ampfin_core::mix::{self, Mix, SavedMixMap};
 use ampfin_core::models::*;
+use ampfin_core::stats::{self, ScrobblePeriod, ScrobbleReport};
 use iced::widget::{image, operation, scrollable};
 use iced::{Size, Subscription, Task};
 use std::collections::{HashMap, HashSet};
@@ -23,8 +34,16 @@ use std::time::{Duration, Instant, SystemTime};
 pub const PAGE_SCROLL: &str = "page";
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum InfoTarget {
+    Track(String),
+    Album(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Page {
     Home,
+    Mixes,
+    Mix(String),
     Artists,
     Artist(String),
     Albums,
@@ -37,6 +56,12 @@ pub enum Page {
     Favorites,
     Search,
     NowPlaying,
+    Info(InfoTarget),
+    Dr,
+    Equalizer,
+    Stats,
+    Downloads,
+    ArtistMerge,
     /// "Cambia copertina" for an album.
     Cover(String),
     /// "Aggiungi a playlist" for a song.
@@ -62,6 +87,14 @@ impl AlbumSort {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrTab {
+    #[default]
+    Albums,
+    Songs,
+    Compare,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanInfo {
     pub selected: usize,
@@ -82,14 +115,28 @@ pub enum SyncEvent {
 }
 
 #[derive(Debug, Clone)]
+pub enum DrEvent {
+    Progress { done: usize, total: usize, title: String },
+    Measured { id: String, value: f64 },
+    Error(String),
+    Done { measured: usize, failed: usize, cancelled: bool },
+}
+
+#[derive(Debug, Clone)]
 pub enum IpodMsg {
     Format(Format),
     RemoveUnselected(bool),
+    SkipDuplicates(bool),
     SourceOn(Source, bool),
     SourceCount(Source, usize),
     Toggle(Kind, String, String, Option<String>),
     RemoveEntry(usize),
     Import,
+    CheckLibrary,
+    Checked(Result<IpodLibraryReport, String>),
+    HealDuplicates,
+    SnoozeSuggestion(String),
+    AddSuggestion(String, String),
     Preview,
     Planned(Result<(PlanInfo, Arc<Library>), String>),
     Sync,
@@ -122,14 +169,19 @@ pub enum Msg {
     Back,
     Search(String),
     AlbumSort(AlbumSort),
+    TrackSort(TrackSort),
     Scrolled(scrollable::Viewport),
     Resized(Size),
     NeedCover(String),
     CoverDone(String, bool),
+    CoverColor(String, Option<(f32, f32, f32)>),
     /// Plays the songs of the current page from this one on.
     PlayAt(usize),
     PlayAll { shuffle: bool },
     PlayAlbum(String),
+    PlayTrackList(Vec<AudioItem>, usize, bool),
+    InstantMix(String),
+    InstantMixLoaded(Result<Vec<AudioItem>, String>),
     QueueJump(usize),
     QueueAppend(String),
     QueueRemove(usize),
@@ -138,6 +190,8 @@ pub enum Msg {
     ToggleFavorite(String),
     FavoriteDone(String, bool, Result<(), String>),
     Lyrics(String, Vec<LyricLine>),
+    ItemDetailsLoaded(String, Result<ItemInfo, String>),
+    // Covers
     CoverCanEdit(String, Result<bool, String>),
     CoverServer(String, Result<Vec<CoverCandidate>, String>),
     CoverQuery(String),
@@ -150,7 +204,10 @@ pub enum Msg {
     CoverApply,
     CoverApplied(Result<String, String>),
     CoverFile(String),
+    CoverBrowse,
+    CoverBrowsed(Option<PathBuf>),
     CoverUpload,
+    // Playlists
     PlaylistName(String),
     PlaylistCreate,
     PlaylistCreated(Result<String, String>),
@@ -161,6 +218,7 @@ pub enum Msg {
     /// `Some(playlist)`: its songs are read again.
     PlaylistDone(Option<String>, Result<(), String>),
     PlaylistDeleted(String, Result<(), String>),
+    // Playback
     PlayPause,
     Next,
     Previous,
@@ -169,6 +227,64 @@ pub enum Msg {
     Volume(f64),
     ToggleShuffle,
     ToggleRepeat,
+    // Quality & Settings
+    SetQuality(StreamQuality),
+    SetNotifications(bool),
+    SetAlbumColorBg(bool),
+    SetDrPlayerBadge(bool),
+    SetDrBadgeStyle(DrBadgeStyle),
+    // Equalizer
+    EqEnabled(bool),
+    EqPreset(EqPreset),
+    EqBand(usize, f64),
+    EqReset,
+    // DR Meter
+    DrTab(DrTab),
+    DrSearch(String),
+    DrMeasureTrack(String),
+    DrMeasureAlbum(String),
+    DrMeasureLibrary,
+    DrCancel,
+    DrEvent(DrEvent),
+    DrSync,
+    DrSynced(Result<(DrStore, DrSyncSummary), String>),
+    DrImportBrowse,
+    DrImportPicked(Option<PathBuf>),
+    DrExportBrowse,
+    DrExportPicked(Option<PathBuf>),
+    DrCompareSetA(String),
+    DrCompareSetB(String),
+    // Stats
+    StatsRefresh,
+    StatsPeriod(ScrobblePeriod),
+    StatsLoaded(ScrobbleReport),
+    StatsAvatarLoaded(Option<Vec<u8>>),
+    StatsToggleExpand(u8),
+    // Mixes
+    MixSave(String),
+    MixSaved(String, Result<(String, String), String>),
+    // Offline & Cache
+    DownloadTrack(String),
+    DownloadAlbum(String),
+    DownloadDone(String, Result<PathBuf, String>),
+    RemoveDownload(String),
+    ClearDownloads,
+    CacheStored(String, bool),
+    CacheLimitGb(u64),
+    CacheWindowDays(u32),
+    CacheMinPlays(usize),
+    ClearCache,
+    // Artist Merge
+    MergeAutoToggle(bool),
+    MergeSplitToggle(bool),
+    MergeSearch(String),
+    MergeSetPrimary(String),
+    MergeToggleSecondary(String),
+    MergeApply,
+    MergeSeparateGroup(String),
+    MergeStartFromArtist(String),
+    // System
+    KeyPressed(iced::keyboard::Key, iced::keyboard::Modifiers, bool),
     Tick,
     Mpris(mpris::Command),
     Ipod(IpodMsg),
@@ -218,6 +334,110 @@ pub struct PlaylistForm {
     pub confirm_delete: Option<String>,
 }
 
+pub struct DrState {
+    pub store: DrStore,
+    pub tab: DrTab,
+    pub search: String,
+    pub running: bool,
+    pub done: usize,
+    pub total: usize,
+    pub current: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+    pub syncing: bool,
+    pub message: Option<String>,
+    pub compare_a: Option<String>,
+    pub compare_b: Option<String>,
+}
+
+impl Default for DrState {
+    fn default() -> Self {
+        Self {
+            store: DrStore::load(),
+            tab: DrTab::Albums,
+            search: String::new(),
+            running: false,
+            done: 0,
+            total: 0,
+            current: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            syncing: false,
+            message: None,
+            compare_a: None,
+            compare_b: None,
+        }
+    }
+}
+
+pub struct StatsState {
+    pub loading: bool,
+    pub report: Option<ScrobbleReport>,
+    pub period: ScrobblePeriod,
+    pub avatar: Option<image::Handle>,
+    pub expanded_artists: bool,
+    pub expanded_albums: bool,
+    pub expanded_tracks: bool,
+}
+
+impl Default for StatsState {
+    fn default() -> Self {
+        Self {
+            loading: false,
+            report: None,
+            period: ScrobblePeriod::Month,
+            avatar: None,
+            expanded_artists: false,
+            expanded_albums: false,
+            expanded_tracks: false,
+        }
+    }
+}
+
+pub struct MixState {
+    pub list: Vec<Mix>,
+    pub saved: SavedMixMap,
+    pub saving_id: Option<String>,
+    pub message: Option<String>,
+}
+
+impl Default for MixState {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            saved: SavedMixMap::load(),
+            saving_id: None,
+            message: None,
+        }
+    }
+}
+
+pub struct OfflineState {
+    pub downloads: DownloadStore,
+    pub cache: SongCache,
+    pub downloading: HashSet<String>,
+    pub caching: HashSet<String>,
+    pub message: Option<String>,
+}
+
+impl Default for OfflineState {
+    fn default() -> Self {
+        Self {
+            downloads: DownloadStore::scan(),
+            cache: SongCache::load(),
+            downloading: HashSet::new(),
+            caching: HashSet::new(),
+            message: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MergeUiState {
+    pub primary_id: Option<String>,
+    pub selected_ids: HashSet<String>,
+    pub search: String,
+    pub message: Option<String>,
+}
+
 #[derive(Default)]
 pub struct IpodState {
     pub volume: Option<Volume>,
@@ -227,6 +447,9 @@ pub struct IpodState {
     pub stats: HashMap<String, sync::Stats>,
     pub total: sync::Stats,
     pub plan: Option<PlanInfo>,
+    pub checking: bool,
+    pub report: Option<IpodLibraryReport>,
+    pub snooze: SnoozeStore,
     pub busy: bool,
     pub running: bool,
     pub progress: Option<sync::Progress>,
@@ -247,11 +470,13 @@ pub struct App {
     pub login: LoginForm,
 
     pub page: Page,
+    last_artist_name: Option<String>,
     history: Vec<(Page, f32)>,
     pub scroll_y: f32,
     pub window: Size,
     pub search: String,
     pub album_sort: AlbumSort,
+    pub track_sort: TrackSort,
     /// What the current page lists, worked out when it opens.
     pub view_tracks: Vec<AudioItem>,
     pub view_albums: Vec<AlbumItem>,
@@ -277,8 +502,20 @@ pub struct App {
     /// is kept in memory with a fresh identity for iced's cache.
     pub cover_fresh: HashMap<String, image::Handle>,
     cover_changed: HashSet<String>,
+    pub cover_colors: HashMap<String, (f32, f32, f32)>,
+    cover_color_requested: HashSet<String>,
     pub cover: CoverState,
     pub playlist_form: PlaylistForm,
+
+    /// Detailed metadata fetched on demand for `Page::Info` and Now Playing format badge.
+    pub item_details: HashMap<String, ItemInfo>,
+    pub info_loading: bool,
+
+    pub dr: DrState,
+    pub stats: StatsState,
+    pub mixes: MixState,
+    pub offline: OfflineState,
+    pub merge_ui: MergeUiState,
 
     player: Option<player::Player>,
     mpris: Option<mpris::Handle>,
@@ -318,14 +555,18 @@ enum CoverSource {
 }
 
 fn main() -> iced::Result {
+    let _instance_lock = match desktop::acquire_single_instance() {
+        Some(lock) => lock,
+        None => return Ok(()),
+    };
     style::reload();
     iced::application(App::boot, App::update, ui::view)
         .title("Ampfin")
         .theme(|_: &App| style::theme())
         .subscription(App::subscription)
         .window(iced::window::Settings {
-            size: Size::new(1180.0, 760.0),
-            min_size: Some(Size::new(760.0, 480.0)),
+            size: Size::new(1240.0, 800.0),
+            min_size: Some(Size::new(780.0, 500.0)),
             platform_specific: iced::window::settings::PlatformSpecific { application_id: "ampfin".into(), ..Default::default() },
             ..Default::default()
         })
@@ -346,6 +587,7 @@ impl App {
         };
         if let Some(player) = &player {
             player.set_volume(config.volume);
+            player.set_eq(config.eq.effective_gains());
         }
         let covers = std::fs::read_dir(config::cache_dir().join("covers"))
             .map(|dir| dir.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".jpg").map(str::to_string)).collect())
@@ -359,11 +601,13 @@ impl App {
             loading: false,
             error: None,
             page: Page::Home,
+            last_artist_name: None,
             history: Vec::new(),
             scroll_y: 0.0,
-            window: Size::new(1180.0, 760.0),
+            window: Size::new(1240.0, 800.0),
             search: String::new(),
             album_sort: AlbumSort::Recent,
+            track_sort: TrackSort::Name,
             view_tracks: Vec::new(),
             view_albums: Vec::new(),
             view_artists: Vec::new(),
@@ -381,8 +625,17 @@ impl App {
             cover_missing: HashSet::new(),
             cover_fresh: HashMap::new(),
             cover_changed: HashSet::new(),
+            cover_colors: HashMap::new(),
+            cover_color_requested: HashSet::new(),
             cover: CoverState::default(),
             playlist_form: PlaylistForm::default(),
+            item_details: HashMap::new(),
+            info_loading: false,
+            dr: DrState::default(),
+            stats: StatsState::default(),
+            mixes: MixState::default(),
+            offline: OfflineState::default(),
+            merge_ui: MergeUiState::default(),
             player,
             mpris: Some(mpris::start()),
             queue: Vec::new(),
@@ -395,25 +648,37 @@ impl App {
             lyrics: None,
             session: String::new(),
             last_report: Instant::now(),
-            ipod: IpodState { selection: Selection::load(), ..IpodState::default() },
+            ipod: IpodState {
+                selection: Selection::load(),
+                snooze: SnoozeStore::load(),
+                ..IpodState::default()
+            },
             theme_stamp: style::stamp(),
             ticks: 0,
         };
         if app.login.server.is_empty() {
             app.login.server = "http://192.168.0.106:8096".into();
         }
+        app.regenerate_mixes();
         app.rebuild_view();
         app.refresh_ipod();
-        let start = if app.api.is_some() { app.fetch_everything() } else { Task::none() };
+        let start = if app.api.is_some() {
+            Task::batch([app.fetch_everything(), app.sync_dr(false)])
+        } else {
+            Task::none()
+        };
         (app, start)
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        let tick = if self.playing || self.ipod.running { 500 } else { 2000 };
+        let tick = if self.playing || self.ipod.running || self.dr.running { 500 } else { 2000 };
         Subscription::batch([
             iced::time::every(Duration::from_millis(tick)).map(|_| Msg::Tick),
-            iced::event::listen_with(|event, _, _| match event {
+            iced::event::listen_with(|event, status, _| match event {
                 iced::Event::Window(iced::window::Event::Resized(size)) => Some(Msg::Resized(size)),
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    Some(Msg::KeyPressed(key, modifiers, status == iced::event::Status::Ignored))
+                }
                 _ => None,
             }),
             Subscription::run(mpris::commands).map(Msg::Mpris),
@@ -434,6 +699,42 @@ impl App {
 
     pub fn artist_of<'a>(&'a self, item: &'a AudioItem) -> &'a str {
         self.library.artist_name(item).unwrap_or("Artista sconosciuto")
+    }
+
+    /// Subtle background tint color for the active page (NowPlaying or Album), when enabled.
+    pub fn active_bg_tint(&self) -> Option<(f32, f32, f32)> {
+        if !self.config.album_color_bg {
+            return None;
+        }
+        let id = match &self.page {
+            Page::NowPlaying => self.current_track().map(|t| t.album_id.as_deref().unwrap_or(&t.id)),
+            Page::Album(id) => Some(id.as_str()),
+            _ => None,
+        }?;
+        self.cover_colors.get(id).copied()
+    }
+
+    fn request_cover_color(&mut self, id: String) -> Task<Msg> {
+        if !self.config.album_color_bg || !self.covers.contains(&id) || self.cover_colors.contains_key(&id) || !self.cover_color_requested.insert(id.clone()) {
+            return Task::none();
+        }
+        let path = cover_path(&id);
+        Task::perform(
+            async move {
+                let rgb = tokio::task::spawn_blocking(move || covers::dominant_rgb(&path)).await.ok().flatten();
+                (id, rgb)
+            },
+            |(id, rgb)| Msg::CoverColor(id, rgb),
+        )
+    }
+
+    fn regenerate_mixes(&mut self) {
+        if self.library.is_empty() {
+            self.mixes.list.clear();
+        } else {
+            let user_key = if self.config.user_id.is_empty() { "local" } else { &self.config.user_id };
+            self.mixes.list = mix::generate(&self.library, user_key);
+        }
     }
 
     // MARK: Loading
@@ -470,6 +771,45 @@ impl App {
         Task::batch([self.fetch_library(), self.fetch_recent_played()])
     }
 
+    fn fetch_item_info(&mut self, target: &InfoTarget) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        let id = match target {
+            InfoTarget::Track(id) | InfoTarget::Album(id) => id.clone(),
+        };
+        if self.item_details.contains_key(&id) {
+            self.info_loading = false;
+            return Task::none();
+        }
+        self.info_loading = true;
+        let is_album = matches!(target, InfoTarget::Album(_));
+        let library = self.library.clone();
+        let track_dr = self.dr.store.get(&id).map(|r| r.value);
+        let album_dr_text = if is_album {
+            self.dr
+                .store
+                .album_stats(&self.library, &id)
+                .map(|s| format!("DR{} (min DR{}, max DR{}, {}/{})", s.dr, s.min_dr, s.max_dr, s.measured, s.total))
+        } else {
+            None
+        };
+        Task::perform(
+            async move {
+                let raw = api.fetch_item_details(&id).await.map_err(|e| e.to_string())?;
+                let parsed = if is_album {
+                    let tracks = library.album_tracks(&id);
+                    info::parse_album_info(&raw, &tracks, album_dr_text)
+                } else {
+                    info::parse_track_info(&raw, track_dr)
+                };
+                Ok((id, parsed))
+            },
+            |res| match res {
+                Ok((id, info)) => Msg::ItemDetailsLoaded(id, Ok(info)),
+                Err(e) => Msg::ItemDetailsLoaded(String::new(), Err(e)),
+            },
+        )
+    }
+
     /// Works out what the current page lists.
     fn rebuild_view(&mut self) {
         let library = self.library.clone();
@@ -479,12 +819,18 @@ impl App {
                 albums = library.albums.iter().take(18).cloned().collect();
                 tracks = self.recent_played.iter().take(30).cloned().collect();
             }
+            Page::Mix(mix_id) => {
+                if let Some(m) = self.mixes.list.iter().find(|m| &m.id == mix_id) {
+                    tracks = m.tracks.clone();
+                }
+            }
             Page::Artists => {
                 artists = library.artists().to_vec();
                 artists.sort_by_cached_key(|a| ampfin_core::merge::key(&a.name));
             }
             Page::Artist(id) => {
                 if let Some(artist) = library.artists().iter().find(|a| &a.id == id) {
+                    self.last_artist_name = Some(artist.name.clone());
                     albums = library.albums_by_artist(artist).into_iter().cloned().collect();
                     albums.sort_by(|a, b| b.production_year.cmp(&a.production_year).then(a.name.cmp(&b.name)));
                     let order: HashMap<&str, usize> = albums.iter().enumerate().map(|(i, a)| (a.id.as_str(), i)).collect();
@@ -515,7 +861,10 @@ impl App {
                 artists = library.artists().iter().filter(|a| in_genre(&a.genres, name)).cloned().collect();
                 tracks = library.tracks.iter().filter(|t| in_genre(&t.genres, name)).cloned().collect();
             }
-            Page::Tracks => tracks = library.tracks.clone(),
+            Page::Tracks => {
+                tracks = library.tracks.clone();
+                self.track_sort.sort_tracks(&library, &mut tracks);
+            }
             Page::Playlist(id) => tracks = self.playlist_tracks.get(id).cloned().unwrap_or_default(),
             Page::Favorites => {
                 albums = library.favorite_albums().into_iter().cloned().collect();
@@ -529,7 +878,29 @@ impl App {
                     tracks = library.tracks.iter().filter(|t| t.name.to_lowercase().contains(&query)).take(100).cloned().collect();
                 }
             }
-            Page::Playlists | Page::NowPlaying | Page::Cover(_) | Page::AddTo(_) | Page::Ipod | Page::Settings => {}
+            Page::Downloads => {
+                let mut dl_tracks: Vec<AudioItem> = self
+                    .offline
+                    .downloads
+                    .files
+                    .keys()
+                    .filter_map(|id| library.track(id).cloned())
+                    .collect();
+                dl_tracks.sort_by_cached_key(|t| t.name.to_lowercase());
+                tracks = dl_tracks;
+            }
+            Page::Mixes
+            | Page::Playlists
+            | Page::NowPlaying
+            | Page::Info(_)
+            | Page::Dr
+            | Page::Equalizer
+            | Page::Stats
+            | Page::ArtistMerge
+            | Page::Cover(_)
+            | Page::AddTo(_)
+            | Page::Ipod
+            | Page::Settings => {}
         }
         self.view_tracks = tracks;
         self.view_albums = albums;
@@ -547,7 +918,10 @@ impl App {
                 | Page::Album(_)
                 | Page::Genre(_)
                 | Page::Playlist(_)
+                | Page::Mix(_)
                 | Page::NowPlaying
+                | Page::Info(_)
+                | Page::ArtistMerge
                 | Page::Cover(_)
                 | Page::AddTo(_)
         );
@@ -564,11 +938,39 @@ impl App {
         self.scroll_y = scroll;
         self.rebuild_view();
         let mut tasks = vec![operation::scroll_to(PAGE_SCROLL, scrollable::AbsoluteOffset { x: None, y: Some(scroll) })];
-        match &self.page {
+        match self.page.clone() {
+            Page::Album(id) => {
+                tasks.push(self.request_cover_color(id));
+            }
+            Page::NowPlaying => {
+                if let Some(track) = self.current_track().cloned() {
+                    let cid = track.album_id.clone().unwrap_or_else(|| track.id.clone());
+                    tasks.push(self.request_cover_color(cid));
+                    tasks.push(self.fetch_item_info(&InfoTarget::Track(track.id)));
+                }
+            }
+            Page::Info(target) => {
+                tasks.push(self.fetch_item_info(&target));
+            }
+            Page::Stats => {
+                if self.stats.report.is_none() && !self.stats.loading {
+                    tasks.push(self.load_stats());
+                }
+                if self.stats.avatar.is_none() {
+                    if let Some(api) = self.api.clone() {
+                        tasks.push(Task::perform(async move { api.user_image(160).await.ok() }, Msg::StatsAvatarLoaded));
+                    }
+                }
+            }
+            Page::Mixes => {
+                if self.mixes.list.is_empty() && !self.library.is_empty() {
+                    self.regenerate_mixes();
+                }
+            }
             Page::Playlist(id) => {
                 self.playlist_form.confirm_delete = None;
-                if !self.playlist_tracks.contains_key(id) {
-                    tasks.push(self.fetch_playlist(id));
+                if !self.playlist_tracks.contains_key(&id) {
+                    tasks.push(self.fetch_playlist(&id));
                 }
             }
             Page::Ipod => {
@@ -585,7 +987,7 @@ impl App {
                 tasks.extend(missing.iter().map(|id| self.fetch_playlist(id)));
             }
             Page::Cover(id) => {
-                let query = self.library.album(id).map(covers::search_term).unwrap_or_default();
+                let query = self.library.album(&id).map(covers::search_term).unwrap_or_default();
                 self.cover = CoverState { album: id.clone(), query: query.clone(), loading_server: true, searching: true, ..CoverState::default() };
                 if let Some(api) = self.api.clone() {
                     let check = api.clone();
@@ -607,7 +1009,7 @@ impl App {
                 }
             }
             Page::AddTo(song) => {
-                self.playlist_form = PlaylistForm { add_track: Some(song.clone()), ..PlaylistForm::default() };
+                self.playlist_form = PlaylistForm { add_track: Some(song), ..PlaylistForm::default() };
             }
             Page::Playlists => self.playlist_form = PlaylistForm::default(),
             Page::Settings => {
@@ -620,7 +1022,42 @@ impl App {
         Task::batch(tasks)
     }
 
-    // MARK: Playback
+    // MARK: Playback & Transparent Offline/Cache Resolution
+
+    fn stream_url_and_key(&self, api: &Api, track: &AudioItem) -> (String, String) {
+        let url = api.stream_url_for_quality(&track.id, self.config.quality);
+        let ext = self.config.quality.ext_hint(track.container_name().as_deref());
+        let key = cache::cache_key(&track.id, &url, Some(&ext));
+        (url, key)
+    }
+
+    /// Resolves the best playback URI for `track`:
+    /// 1) manual offline download, 2) smart replay cache, 3) Jellyfin HTTP stream (quality-aware).
+    fn resolve_uri(&self, track: &AudioItem) -> Option<(String, Option<String>, bool)> {
+        if let Some(local) = self.offline.downloads.local_path(&track.id) {
+            return Some((desktop::path_to_file_uri(local), None, true));
+        }
+        let api = self.api.as_ref()?;
+        let (url, key) = self.stream_url_and_key(api, track);
+        if let Some(cached) = self.offline.cache.cached_file(&key) {
+            return Some((desktop::path_to_file_uri(&cached), Some(key), true));
+        }
+        Some((url, Some(key), false))
+    }
+
+    fn protected_cache_keys(&self) -> HashSet<String> {
+        let mut set = HashSet::new();
+        let Some(api) = &self.api else { return set };
+        if let Some(t) = self.current_track() {
+            set.insert(self.stream_url_and_key(api, t).1);
+        }
+        if let Some(i) = self.next_index() {
+            if let Some(t) = self.queue.get(i) {
+                set.insert(self.stream_url_and_key(api, t).1);
+            }
+        }
+        set
+    }
 
     fn report(&self, kind: u8, item_id: String, position: f64, paused: bool) -> Task<Msg> {
         let Some(api) = self.api.clone() else { return Task::none() };
@@ -650,8 +1087,9 @@ impl App {
 
     /// Tells the player which song follows, for a change without a gap.
     fn queue_next(&self) {
-        let (Some(player), Some(api)) = (&self.player, &self.api) else { return };
-        player.set_next(self.next_index().map(|i| api.stream_url(&self.queue[i].id)));
+        let Some(player) = &self.player else { return };
+        let next_uri = self.next_index().and_then(|i| self.queue.get(i)).and_then(|t| self.resolve_uri(t)).map(|(u, _, _)| u);
+        player.set_next(next_uri);
     }
 
     /// The words of a song, from the server. Empty lines when the server has none.
@@ -666,22 +1104,58 @@ impl App {
         self.position = 0.0;
         self.last_report = Instant::now();
         self.session = format!("{}-{}", track.id, self.ticks);
+
+        let cover_id = track.album_id.clone().unwrap_or_else(|| track.id.clone());
+        let cover_file = self.covers.contains(&cover_id).then(|| cover_path(&cover_id));
+        let artist = self.artist_of(&track).to_string();
+        let album_str = track.album.clone().unwrap_or_default();
+
         if let Some(mpris) = &self.mpris {
-            let cover_id = track.album_id.clone().unwrap_or_else(|| track.id.clone());
             mpris.send(mpris::Update::Track {
                 id: track.id.clone(),
                 title: track.name.clone(),
-                artist: self.artist_of(&track).to_string(),
-                album: track.album.clone().unwrap_or_default(),
+                artist: artist.clone(),
+                album: album_str.clone(),
                 duration: track.duration(),
-                art: self.covers.contains(&cover_id).then(|| format!("file://{}", cover_path(&cover_id).display())),
+                art: cover_file.as_ref().map(|p| format!("file://{}", p.display())),
             });
             mpris.send(mpris::Update::Playing(true));
         }
+
+        if self.config.notifications {
+            let sub = if album_str.is_empty() { artist.clone() } else { format!("{artist} — {album_str}") };
+            desktop::notify_track(&track.name, &sub, cover_file.as_deref());
+        }
+
         self.queue_next();
-        let cover = self.need_cover(track.album_id.clone().unwrap_or_else(|| track.id.clone()));
-        let lyrics = self.fetch_lyrics(&track.id);
-        Task::batch([self.report(0, track.id, 0.0, false), cover, lyrics])
+        let mut tasks = vec![
+            self.report(0, track.id.clone(), 0.0, false),
+            self.need_cover(cover_id.clone()),
+            self.request_cover_color(cover_id),
+            self.fetch_lyrics(&track.id),
+            self.fetch_item_info(&InfoTarget::Track(track.id.clone())),
+        ];
+
+        // Smart replay cache: record play or cache streamed track asynchronously.
+        if let Some((uri, Some(key), is_local)) = self.resolve_uri(&track) {
+            if is_local {
+                self.offline.cache.record_play(&key);
+                let prot = self.protected_cache_keys();
+                self.offline.cache.trim(&self.config.song_cache, &prot);
+            } else if !self.offline.downloads.is_downloaded(&track.id) && self.offline.caching.insert(key.clone()) {
+                if let Some(api) = self.api.clone() {
+                    tasks.push(Task::perform(
+                        async move {
+                            let ok = cache::cache_stream(&api, &uri, &key).await.is_ok();
+                            (key, ok)
+                        },
+                        |(key, ok)| Msg::CacheStored(key, ok),
+                    ));
+                }
+            }
+        }
+
+        Task::batch(tasks)
     }
 
     fn stop_report(&self) -> Task<Msg> {
@@ -698,9 +1172,12 @@ impl App {
         }
         self.current = Some(index);
         self.playing = true;
-        if let (Some(player), Some(api)) = (&self.player, &self.api) {
-            player.set_auth(&api.auth_header());
-            player.play(&api.stream_url(&self.queue[index].id));
+        let uri = self.resolve_uri(&self.queue[index]).map(|(u, _, _)| u);
+        if let (Some(player), Some(uri)) = (&self.player, uri) {
+            if let Some(api) = &self.api {
+                player.set_auth(&api.auth_header());
+            }
+            player.play(&uri);
         } else if self.player.is_none() {
             self.error = Some("GStreamer non disponibile: non posso riprodurre.".into());
         }
@@ -785,7 +1262,6 @@ impl App {
         for event in events {
             match event {
                 player::Event::Advanced => {
-                    // The old song played to its end.
                     if let Some(track) = self.current_track() {
                         tasks.push(self.report(2, track.id.clone(), track.duration(), false));
                     }
@@ -850,15 +1326,128 @@ impl App {
         )
     }
 
+    // MARK: DR Meter & Sync
+
+    fn sync_dr(&mut self, force_upload: bool) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        if self.dr.syncing {
+            return Task::none();
+        }
+        self.dr.syncing = true;
+        let mut store = self.dr.store.clone();
+        Task::perform(
+            async move {
+                let summary = dr::sync_with_server(&api, &mut store, force_upload)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((store, summary))
+            },
+            Msg::DrSynced,
+        )
+    }
+
+    fn start_dr_measure(&mut self, tracks: Vec<AudioItem>) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        if self.dr.running || tracks.is_empty() {
+            return Task::none();
+        }
+        self.dr.running = true;
+        self.dr.done = 0;
+        self.dr.total = tracks.len();
+        self.dr.current = None;
+        self.dr.message = None;
+        self.dr.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.dr.cancel.clone();
+        let downloads = self.offline.downloads.clone();
+
+        let stream = iced::stream::channel(64, async move |mut out: futures::channel::mpsc::Sender<DrEvent>| {
+            use futures::SinkExt;
+            let temp_dir = config::cache_dir().join("dr-tmp");
+            let _ = tokio::fs::create_dir_all(&temp_dir).await;
+            let total = tracks.len();
+            let mut measured = 0usize;
+            let mut failed = 0usize;
+            for (idx, track) in tracks.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = out.send(DrEvent::Done { measured, failed, cancelled: true }).await;
+                    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                    return;
+                }
+                let _ = out
+                    .send(DrEvent::Progress { done: idx, total, title: track.name.clone() })
+                    .await;
+                let (path, cleanup) = if let Some(local) = downloads.local_path(&track.id) {
+                    (local.to_path_buf(), false)
+                } else {
+                    let ext = track.container_name().unwrap_or_else(|| "audio".into());
+                    let tmp = temp_dir.join(format!("{}.{ext}", track.id));
+                    match api.download_original(&track.id, &tmp).await {
+                        Ok(_) => (tmp, true),
+                        Err(e) => {
+                            failed += 1;
+                            let _ = out.send(DrEvent::Error(format!("{}: {e}", track.name))).await;
+                            continue;
+                        }
+                    }
+                };
+                match dr::measure_file(&path).await {
+                    Ok(value) => {
+                        measured += 1;
+                        let _ = out.send(DrEvent::Measured { id: track.id, value }).await;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        let _ = out.send(DrEvent::Error(format!("{}: {e}", track.name))).await;
+                    }
+                }
+                if cleanup {
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+            }
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            let _ = out.send(DrEvent::Done { measured, failed, cancelled: false }).await;
+        });
+        Task::run(stream, Msg::DrEvent)
+    }
+
+    // MARK: Stats
+
+    fn load_stats(&mut self) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        self.stats.loading = true;
+        let library = self.library.clone();
+        Task::perform(async move { stats::fetch_report(&api, &library).await }, Msg::StatsLoaded)
+    }
+
+    // MARK: Downloads
+
+    fn start_download_tracks(&mut self, tracks: Vec<AudioItem>) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        let mut tasks = Vec::new();
+        for track in tracks {
+            if self.offline.downloads.is_downloaded(&track.id) || !self.offline.downloading.insert(track.id.clone()) {
+                continue;
+            }
+            let api = api.clone();
+            let id = track.id.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let res = cache::download_track(&api, &track).await.map_err(|e| e.to_string());
+                    (id, res)
+                },
+                |(id, res)| Msg::DownloadDone(id, res),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
     // MARK: Covers
 
-    /// The small picture of a cover the user can pick, downloaded when its tile shows up.
     fn cover_thumb(&mut self, url: String) -> Task<Msg> {
         if self.cover.thumbs.contains(&url) || self.cover.thumb_failed.contains(&url) || !self.cover.thumb_requested.insert(url.clone()) {
             return Task::none();
         }
         let path = candidate_path(&url);
-        // Already downloaded when the page was open before: no need to ask again.
         if path.exists() {
             self.cover.thumbs.insert(url);
             return Task::none();
@@ -883,9 +1472,6 @@ impl App {
         )
     }
 
-    /// Downloads the picture (or reads the file), makes it a JPEG and makes it the cover on
-    /// the server. The server would download a store's picture itself, but on this network it
-    /// can take minutes: doing it here always works.
     fn apply_cover(&mut self, source: CoverSource) -> Task<Msg> {
         let Some(api) = self.api.clone() else { return Task::none() };
         if self.cover.busy {
@@ -934,6 +1520,7 @@ impl App {
         let changed = volume.as_ref().map(|v| &v.root) != self.ipod.volume.as_ref().map(|v| &v.root);
         if changed {
             self.ipod.plan = None;
+            self.ipod.report = None;
             self.ipod.on_device = volume
                 .as_ref()
                 .and_then(|v| Manifest::read(&v.root).ok().flatten())
@@ -958,6 +1545,63 @@ impl App {
         self.ipod.plan = None;
     }
 
+    fn start_ipod_sync(&mut self, heal_duplicates: bool) -> Task<Msg> {
+        let (Some(accounts), Some(volume)) = (self.accounts.clone(), self.ipod.volume.clone()) else { return Task::none() };
+        let Some(api) = accounts.main().cloned() else { return Task::none() };
+        if self.ipod.running {
+            return Task::none();
+        }
+        self.ipod.running = true;
+        self.ipod.summary = None;
+        self.ipod.message = None;
+        self.ipod.progress = Some(sync::Progress::default());
+        self.ipod.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.ipod.cancel.clone();
+        let selection = self.ipod.selection.clone();
+        let disabled = self.config.disabled_libraries.clone();
+        let skip_duplicates = self.config.ipod_skip_duplicates;
+        let user_matches = self.ipod.report.as_ref().map(|r| r.user_matches.clone()).unwrap_or_default();
+
+        let stream = iced::stream::channel(64, async move |mut out: futures::channel::mpsc::Sender<SyncEvent>| {
+            use futures::SinkExt;
+            let stop = |reason: String| SyncEvent::Done(sync::Summary { stop_reason: Some(reason), ..Default::default() });
+            let library = match Library::fetch(&accounts, &disabled).await {
+                Ok(library) => Arc::new(library),
+                Err(e) => {
+                    let _ = out.send(stop(format!("Non riesco a leggere la libreria: {e}. Non tocco l'iPod."))).await;
+                    return;
+                }
+            };
+            let _ = out.send(SyncEvent::Library(library.clone())).await;
+            let job = match sync::resolve(&accounts, &library, &selection, &disabled).await {
+                Ok(job) => job,
+                Err(failed) => {
+                    let _ = out.send(stop(format!("Non riesco a leggere dal server: {}. Non tocco l'iPod.", failed.join(", ")))).await;
+                    return;
+                }
+            };
+            let sender = std::sync::Mutex::new(out.clone());
+            let progress = move |p: sync::Progress| {
+                let _ = sender.lock().unwrap().try_send(SyncEvent::Progress(p));
+            };
+            let summary = sync::run_with_matches(
+                &volume.root,
+                &api,
+                &job,
+                selection.format,
+                selection.remove_unselected,
+                &user_matches,
+                skip_duplicates,
+                heal_duplicates,
+                cancel,
+                &progress,
+            )
+            .await;
+            let _ = out.send(SyncEvent::Done(summary)).await;
+        });
+        Task::run(stream, |event| Msg::Ipod(IpodMsg::Event(event)))
+    }
+
     fn ipod(&mut self, msg: IpodMsg) -> Task<Msg> {
         match msg {
             IpodMsg::Format(format) => {
@@ -968,6 +1612,11 @@ impl App {
             IpodMsg::RemoveUnselected(on) => {
                 self.ipod.selection.remove_unselected = on;
                 self.ipod.selection.save();
+                self.ipod.plan = None;
+            }
+            IpodMsg::SkipDuplicates(on) => {
+                self.config.ipod_skip_duplicates = on;
+                let _ = self.config.save();
                 self.ipod.plan = None;
             }
             IpodMsg::SourceOn(source, on) => {
@@ -1012,12 +1661,56 @@ impl App {
                     None => self.ipod.message = Some("Sull'iPod non c'è niente messo da Ampfin.".into()),
                 }
             }
+            IpodMsg::CheckLibrary => {
+                let Some(volume) = self.ipod.volume.clone() else { return Task::none() };
+                if self.ipod.checking {
+                    return Task::none();
+                }
+                self.ipod.checking = true;
+                self.ipod.message = None;
+                let library = self.library.clone();
+                let selection = self.ipod.selection.clone();
+                let skip = self.config.ipod_skip_duplicates;
+                return Task::perform(
+                    async move { ipod_check::check_ipod_library(&volume, &library, &selection, skip).await },
+                    |res| Msg::Ipod(IpodMsg::Checked(res)),
+                );
+            }
+            IpodMsg::Checked(result) => {
+                self.ipod.checking = false;
+                match result {
+                    Ok(report) => self.ipod.report = Some(report),
+                    Err(e) => self.ipod.message = Some(format!("Verifica libreria fallita: {e}")),
+                }
+            }
+            IpodMsg::HealDuplicates => return self.start_ipod_sync(true),
+            IpodMsg::SnoozeSuggestion(album_id) => {
+                self.ipod.snooze.snooze(&album_id);
+                if let Some(report) = &mut self.ipod.report {
+                    report.same_artist.retain(|s| s.album_id != album_id);
+                    report.favorites.retain(|s| s.album_id != album_id);
+                    report.most_played.retain(|s| s.album_id != album_id);
+                }
+            }
+            IpodMsg::AddSuggestion(album_id, name) => {
+                if !self.ipod.selection.contains(Kind::Album, &album_id) {
+                    self.ipod.selection.toggle(Kind::Album, &album_id, &name, None);
+                    self.refresh_ipod_stats();
+                }
+                if let Some(report) = &mut self.ipod.report {
+                    report.same_artist.retain(|s| s.album_id != album_id);
+                    report.favorites.retain(|s| s.album_id != album_id);
+                    report.most_played.retain(|s| s.album_id != album_id);
+                }
+            }
             IpodMsg::Preview => {
                 let (Some(accounts), Some(volume)) = (self.accounts.clone(), self.ipod.volume.clone()) else { return Task::none() };
                 self.ipod.busy = true;
                 self.ipod.message = None;
                 let selection = self.ipod.selection.clone();
                 let disabled = self.config.disabled_libraries.clone();
+                let skip = self.config.ipod_skip_duplicates;
+                let matches = self.ipod.report.as_ref().map(|r| r.user_matches.clone()).unwrap_or_default();
                 return Task::perform(
                     async move {
                         let library = Library::fetch(&accounts, &disabled).await.map_err(|e| e.to_string())?;
@@ -1027,7 +1720,16 @@ impl App {
                         let manifest = Manifest::read(&volume.root)
                             .map_err(|_| "Non riesco a leggere il manifest sull'iPod.".to_string())?
                             .unwrap_or_default();
-                        let plan = sync::make_plan(&volume.root, &manifest, &job.tracks, selection.format, selection.remove_unselected);
+                        let plan = sync::make_plan_with_matches(
+                            &volume.root,
+                            &manifest,
+                            &job.tracks,
+                            selection.format,
+                            selection.remove_unselected,
+                            &matches,
+                            skip,
+                            false,
+                        );
                         let info = PlanInfo {
                             selected: job.tracks.len(),
                             add: plan.additions.len(),
@@ -1054,48 +1756,7 @@ impl App {
                     Err(e) => self.ipod.message = Some(e),
                 }
             }
-            IpodMsg::Sync => {
-                let (Some(accounts), Some(volume)) = (self.accounts.clone(), self.ipod.volume.clone()) else { return Task::none() };
-                let Some(api) = accounts.main().cloned() else { return Task::none() };
-                if self.ipod.running {
-                    return Task::none();
-                }
-                self.ipod.running = true;
-                self.ipod.summary = None;
-                self.ipod.message = None;
-                self.ipod.progress = Some(sync::Progress::default());
-                self.ipod.cancel = Arc::new(AtomicBool::new(false));
-                let cancel = self.ipod.cancel.clone();
-                let selection = self.ipod.selection.clone();
-                let disabled = self.config.disabled_libraries.clone();
-                let stream = iced::stream::channel(64, async move |mut out: futures::channel::mpsc::Sender<SyncEvent>| {
-                    use futures::SinkExt;
-                    let stop = |reason: String| SyncEvent::Done(sync::Summary { stop_reason: Some(reason), ..Default::default() });
-                    let library = match Library::fetch(&accounts, &disabled).await {
-                        Ok(library) => Arc::new(library),
-                        Err(e) => {
-                            let _ = out.send(stop(format!("Non riesco a leggere la libreria: {e}. Non tocco l'iPod."))).await;
-                            return;
-                        }
-                    };
-                    let _ = out.send(SyncEvent::Library(library.clone())).await;
-                    let job = match sync::resolve(&accounts, &library, &selection, &disabled).await {
-                        Ok(job) => job,
-                        Err(failed) => {
-                            let _ = out.send(stop(format!("Non riesco a leggere dal server: {}. Non tocco l'iPod.", failed.join(", ")))).await;
-                            return;
-                        }
-                    };
-                    let sender = std::sync::Mutex::new(out.clone());
-                    let progress = move |p: sync::Progress| {
-                        let _ = sender.lock().unwrap().try_send(SyncEvent::Progress(p));
-                    };
-                    let summary =
-                        sync::run(&volume.root, &api, &job, selection.format, selection.remove_unselected, cancel, &progress).await;
-                    let _ = out.send(SyncEvent::Done(summary)).await;
-                });
-                return Task::run(stream, |event| Msg::Ipod(IpodMsg::Event(event)));
-            }
+            IpodMsg::Sync => return self.start_ipod_sync(false),
             IpodMsg::Event(SyncEvent::Library(library)) => self.library = library,
             IpodMsg::Event(SyncEvent::Progress(progress)) => self.ipod.progress = Some(progress),
             IpodMsg::Event(SyncEvent::Done(summary)) => {
@@ -1103,6 +1764,7 @@ impl App {
                 self.ipod.progress = None;
                 self.ipod.summary = Some(summary);
                 self.ipod.plan = None;
+                self.ipod.report = None;
                 self.refresh_ipod();
                 self.reread_manifest();
             }
@@ -1162,7 +1824,7 @@ impl App {
                         self.config.store_token(&token);
                         self.accounts = Some(self.config.clients()).filter(|a| !a.is_empty());
                         self.api = self.accounts.as_ref().and_then(|a| a.main().cloned());
-                        return self.fetch_everything();
+                        return Task::batch([self.fetch_everything(), self.sync_dr(false)]);
                     }
                     Err(e) => self.login.error = Some(e),
                 }
@@ -1176,6 +1838,8 @@ impl App {
                 self.api = None;
                 self.accounts = None;
                 self.library = Arc::new(Library::empty());
+                self.mixes.list.clear();
+                self.stats.report = None;
                 self.queue.clear();
                 self.current = None;
                 self.page = Page::Home;
@@ -1189,6 +1853,17 @@ impl App {
                 match result {
                     Ok(library) => {
                         self.library = library;
+                        // Fix from HANDOFF.md: if an open Artist(id) disappeared due to merge changes, re-resolve by name.
+                        if let Page::Artist(ref id) = self.page {
+                            if !self.library.artists().iter().any(|a| &a.id == id) {
+                                if let Some(name) = self.last_artist_name.as_deref() {
+                                    if let Some(found) = self.library.artist_named(name) {
+                                        self.page = Page::Artist(found.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                        self.regenerate_mixes();
                         self.rebuild_view();
                         if self.page == Page::Ipod {
                             self.refresh_ipod_stats();
@@ -1284,21 +1959,31 @@ impl App {
                 self.album_sort = sort;
                 self.rebuild_view();
             }
+            Msg::TrackSort(sort) => {
+                self.track_sort = sort;
+                self.rebuild_view();
+            }
             Msg::Scrolled(viewport) => self.scroll_y = viewport.absolute_offset().y,
             Msg::Resized(size) => self.window = size,
             Msg::NeedCover(id) => return self.need_cover(id),
             Msg::CoverDone(id, ok) => {
                 if ok {
-                    // A cover changed here keeps the file name: the picture in memory is what
-                    // makes iced's cache show the new one.
                     if self.cover_changed.remove(&id) {
                         if let Ok(bytes) = std::fs::read(cover_path(&id)) {
                             self.cover_fresh.insert(id.clone(), image::Handle::from_bytes(bytes));
                         }
+                        self.cover_colors.remove(&id);
+                        self.cover_color_requested.remove(&id);
                     }
-                    self.covers.insert(id);
+                    self.covers.insert(id.clone());
+                    return self.request_cover_color(id);
                 } else {
                     self.cover_missing.insert(id);
+                }
+            }
+            Msg::CoverColor(id, rgb) => {
+                if let Some(rgb) = rgb {
+                    self.cover_colors.insert(id, rgb);
                 }
             }
             Msg::PlayAt(index) => return self.play_list(self.view_tracks.clone(), index, false),
@@ -1313,6 +1998,21 @@ impl App {
                 let tracks = self.library.album_tracks(&id).into_iter().cloned().collect();
                 return self.play_list(tracks, 0, false);
             }
+            Msg::PlayTrackList(tracks, index, shuffle) => {
+                return self.play_list(tracks, index, shuffle);
+            }
+            Msg::InstantMix(item_id) => {
+                let Some(api) = self.api.clone() else { return Task::none() };
+                return Task::perform(
+                    async move { api.fetch_instant_mix(&item_id, 50).await.map_err(|e| e.to_string()) },
+                    Msg::InstantMixLoaded,
+                );
+            }
+            Msg::InstantMixLoaded(result) => match result {
+                Ok(tracks) if !tracks.is_empty() => return self.play_list(tracks, 0, false),
+                Ok(_) => self.error = Some("Instant Mix: nessun brano trovato.".into()),
+                Err(e) => self.error = Some(format!("Instant Mix: {e}")),
+            },
             Msg::QueueJump(index) => return self.start(index),
             Msg::QueueAppend(id) => {
                 if let Some(track) = self.library.track(&id).cloned() {
@@ -1380,6 +2080,13 @@ impl App {
                     self.lyrics = Some((id, lines));
                 }
             }
+            Msg::ItemDetailsLoaded(id, result) => {
+                self.info_loading = false;
+                if let Ok(info) = result {
+                    self.item_details.insert(id, info);
+                }
+            }
+            // Covers
             Msg::CoverCanEdit(album, result) if album == self.cover.album => match result {
                 Ok(can) => self.cover.can_edit = Some(can),
                 Err(e) => {
@@ -1392,7 +2099,6 @@ impl App {
                 self.cover.loading_server = false;
                 match result {
                     Ok(mut covers) => {
-                        // Biggest first: the order the server lists them in is not the best.
                         covers.sort_by_key(|c| std::cmp::Reverse(c.width.unwrap_or(0)));
                         self.cover.server = covers;
                     }
@@ -1428,6 +2134,16 @@ impl App {
                 }
             }
             Msg::CoverFile(path) => self.cover.file = path,
+            Msg::CoverBrowse => {
+                return Task::perform(
+                    desktop::pick_open_file("Scegli copertina", "Immagini", &["*.jpg", "*.jpeg", "*.png", "*.webp"]),
+                    Msg::CoverBrowsed,
+                );
+            }
+            Msg::CoverBrowsed(Some(path)) => {
+                self.cover.file = path.to_string_lossy().into_owned();
+            }
+            Msg::CoverBrowsed(None) => {}
             Msg::CoverUpload => {
                 let source = self.cover.file.trim().to_string();
                 if source.starts_with("http://") || source.starts_with("https://") {
@@ -1454,6 +2170,7 @@ impl App {
                     Err(e) => self.cover.error = Some(format!("Copertina non cambiata: {e}")),
                 }
             }
+            // Playlists
             Msg::PlaylistName(name) => self.playlist_form.name = name,
             Msg::PlaylistCreate => return self.create_playlist(),
             Msg::PlaylistCreated(result) => {
@@ -1464,8 +2181,6 @@ impl App {
                         self.playlist_form.name.clear();
                         let refresh = self.fetch_everything();
                         if from_song {
-                            // From a song: back to the playlists, where it now is. Opening the
-                            // page clears the form, so the message goes in after it.
                             let leave = self.go(Page::Playlists);
                             self.playlist_form.message = Some("Playlist creata.".into());
                             return Task::batch([refresh, leave]);
@@ -1542,6 +2257,7 @@ impl App {
                     Err(e) => self.error = Some(format!("Playlist non eliminata: {e}")),
                 }
             }
+            // Playback
             Msg::PlayPause => return self.toggle_play(),
             Msg::Next => return self.next(),
             Msg::Previous => return self.previous(),
@@ -1578,6 +2294,375 @@ impl App {
                 self.queue_next();
                 if let Some(mpris) = &self.mpris {
                     mpris.send(mpris::Update::Repeat(self.repeat));
+                }
+            }
+            // Quality & Settings
+            Msg::SetQuality(q) => {
+                self.config.quality = q;
+                let _ = self.config.save();
+                self.queue_next();
+            }
+            Msg::SetNotifications(on) => {
+                self.config.notifications = on;
+                let _ = self.config.save();
+            }
+            Msg::SetAlbumColorBg(on) => {
+                self.config.album_color_bg = on;
+                let _ = self.config.save();
+            }
+            Msg::SetDrPlayerBadge(on) => {
+                self.config.dr_player_badge = on;
+                let _ = self.config.save();
+            }
+            Msg::SetDrBadgeStyle(s) => {
+                self.config.dr_badge_style = s;
+                let _ = self.config.save();
+            }
+            // Equalizer
+            Msg::EqEnabled(on) => {
+                self.config.eq.enabled = on;
+                if let Some(player) = &self.player {
+                    player.set_eq(self.config.eq.effective_gains());
+                }
+                let _ = self.config.save();
+            }
+            Msg::EqPreset(preset) => {
+                self.config.eq.apply_preset(preset);
+                if let Some(player) = &self.player {
+                    player.set_eq(self.config.eq.effective_gains());
+                }
+                let _ = self.config.save();
+            }
+            Msg::EqBand(idx, db) => {
+                self.config.eq.set_band(idx, db as f32);
+                if let Some(player) = &self.player {
+                    player.set_eq(self.config.eq.effective_gains());
+                }
+                let _ = self.config.save();
+            }
+            Msg::EqReset => {
+                self.config.eq.reset_flat();
+                if let Some(player) = &self.player {
+                    player.set_eq(self.config.eq.effective_gains());
+                }
+                let _ = self.config.save();
+            }
+            // DR Meter
+            Msg::DrTab(tab) => self.dr.tab = tab,
+            Msg::DrSearch(q) => self.dr.search = q,
+            Msg::DrMeasureTrack(id) => {
+                if let Some(track) = self.library.track(&id).cloned() {
+                    return self.start_dr_measure(vec![track]);
+                }
+            }
+            Msg::DrMeasureAlbum(album_id) => {
+                let tracks: Vec<AudioItem> = self.library.album_tracks(&album_id).into_iter().cloned().collect();
+                return self.start_dr_measure(tracks);
+            }
+            Msg::DrMeasureLibrary => {
+                let missing: Vec<AudioItem> = self
+                    .library
+                    .tracks
+                    .iter()
+                    .filter(|t| self.dr.store.song_dr(&t.id).is_none())
+                    .cloned()
+                    .collect();
+                if missing.is_empty() {
+                    self.dr.message = Some("Tutti i brani della libreria sono già stati misurati.".into());
+                } else {
+                    return self.start_dr_measure(missing);
+                }
+            }
+            Msg::DrCancel => self.dr.cancel.store(true, Ordering::Relaxed),
+            Msg::DrEvent(ev) => match ev {
+                DrEvent::Progress { done, total, title } => {
+                    self.dr.done = done;
+                    self.dr.total = total;
+                    self.dr.current = Some(title);
+                }
+                DrEvent::Measured { id, value } => {
+                    self.dr.store.record(&id, value);
+                    self.dr.done += 1;
+                    if self.dr.done % 10 == 0 {
+                        self.dr.store.save();
+                    }
+                }
+                DrEvent::Error(e) => {
+                    self.dr.message = Some(e);
+                }
+                DrEvent::Done { measured, failed, cancelled } => {
+                    self.dr.running = false;
+                    self.dr.current = None;
+                    self.dr.store.save();
+                    self.dr.message = Some(if cancelled {
+                        format!("Analisi interrotta: {measured} misurati.")
+                    } else if failed > 0 {
+                        format!("Analisi completata: {measured} misurati, {failed} errori.")
+                    } else {
+                        format!("Analisi completata: {measured} brani misurati.")
+                    });
+                    if measured > 0 {
+                        return self.sync_dr(false);
+                    }
+                }
+            },
+            Msg::DrSync => return self.sync_dr(true),
+            Msg::DrSynced(result) => {
+                self.dr.syncing = false;
+                match result {
+                    Ok((store, summary)) => {
+                        self.dr.store = store;
+                        if summary.pulled > 0 || summary.pushed > 0 {
+                            self.dr.message = Some(format!(
+                                "Sync DR: {} ricevuti dal server, {} caricati.",
+                                summary.pulled, summary.pushed
+                            ));
+                        }
+                    }
+                    Err(e) => self.dr.message = Some(format!("Sync DR fallito: {e}")),
+                }
+            }
+            Msg::DrImportBrowse => {
+                return Task::perform(
+                    desktop::pick_open_file("Importa DR (JSON o CSV)", "DR JSON / CSV", &["*.json", "*.csv"]),
+                    Msg::DrImportPicked,
+                );
+            }
+            Msg::DrImportPicked(Some(path)) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let known: HashSet<String> = self.library.tracks.iter().map(|t| t.id.clone()).collect();
+                    match self.dr.store.import_bytes(&bytes, &known) {
+                        Ok(DrImportSummary { imported, unchanged, skipped, invalid }) => {
+                            self.dr.store.save();
+                            self.dr.message = Some(format!(
+                                "Importati {imported} valori DR ({unchanged} invariati, {skipped} non in libreria, {invalid} non validi)."
+                            ));
+                            if imported > 0 {
+                                return self.sync_dr(true);
+                            }
+                        }
+                        Err(e) => self.dr.message = Some(format!("Import DR fallito: {e}")),
+                    }
+                }
+                Err(e) => self.dr.message = Some(format!("Lettura file fallita: {e}")),
+            },
+            Msg::DrImportPicked(None) => {}
+            Msg::DrExportBrowse => {
+                return Task::perform(
+                    desktop::pick_save_file("Esporta DR in JSON", "ampfin-dr.json"),
+                    Msg::DrExportPicked,
+                );
+            }
+            Msg::DrExportPicked(Some(path)) => {
+                let bytes = self.dr.store.export_json();
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => self.dr.message = Some(format!("Esportato in {}.", path.display())),
+                    Err(e) => self.dr.message = Some(format!("Esportazione fallita: {e}")),
+                }
+            }
+            Msg::DrExportPicked(None) => {}
+            Msg::DrCompareSetA(id) => self.dr.compare_a = Some(id),
+            Msg::DrCompareSetB(id) => self.dr.compare_b = Some(id),
+            // Stats
+            Msg::StatsRefresh => return self.load_stats(),
+            Msg::StatsPeriod(p) => self.stats.period = p,
+            Msg::StatsLoaded(report) => {
+                self.stats.loading = false;
+                self.stats.report = Some(report);
+            }
+            Msg::StatsAvatarLoaded(bytes) => {
+                if let Some(b) = bytes.filter(|b| !b.is_empty()) {
+                    self.stats.avatar = Some(image::Handle::from_bytes(b));
+                }
+            }
+            Msg::StatsToggleExpand(which) => match which {
+                0 => self.stats.expanded_artists = !self.stats.expanded_artists,
+                1 => self.stats.expanded_albums = !self.stats.expanded_albums,
+                _ => self.stats.expanded_tracks = !self.stats.expanded_tracks,
+            },
+            // Mixes
+            Msg::MixSave(mix_id) => {
+                let Some(api) = self.api.clone() else { return Task::none() };
+                let Some(m) = self.mixes.list.iter().find(|m| m.id == mix_id).cloned() else { return Task::none() };
+                self.mixes.saving_id = Some(mix_id.clone());
+                self.mixes.message = None;
+                let existing: Vec<String> = self.library.playlists.iter().map(|p| p.playlist.id.clone()).collect();
+                return Task::perform(
+                    async move {
+                        let pid = mix::save_mix_to_jellyfin(&api, &m, &existing).await.map_err(|e| e.to_string())?;
+                        Ok((pid, m.title))
+                    },
+                    move |res| Msg::MixSaved(mix_id.clone(), res),
+                );
+            }
+            Msg::MixSaved(_mix_id, result) => {
+                self.mixes.saving_id = None;
+                match result {
+                    Ok((_playlist_id, title)) => {
+                        self.mixes.saved = SavedMixMap::load();
+                        self.mixes.message = Some(format!("Mix «{title}» salvato come playlist su Jellyfin."));
+                        return self.fetch_everything();
+                    }
+                    Err(e) => self.mixes.message = Some(format!("Salvataggio mix fallito: {e}")),
+                }
+            }
+            // Offline & Cache
+            Msg::DownloadTrack(id) => {
+                if let Some(t) = self.library.track(&id).cloned() {
+                    return self.start_download_tracks(vec![t]);
+                }
+            }
+            Msg::DownloadAlbum(album_id) => {
+                let tracks: Vec<AudioItem> = self.library.album_tracks(&album_id).into_iter().cloned().collect();
+                return self.start_download_tracks(tracks);
+            }
+            Msg::DownloadDone(id, result) => {
+                self.offline.downloading.remove(&id);
+                match result {
+                    Ok(path) => {
+                        self.offline.downloads.files.insert(id, path);
+                        if self.page == Page::Downloads {
+                            self.rebuild_view();
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("Download fallito: {e}")),
+                }
+            }
+            Msg::RemoveDownload(id) => {
+                self.offline.downloads.remove(&id);
+                if self.page == Page::Downloads {
+                    self.rebuild_view();
+                }
+            }
+            Msg::ClearDownloads => {
+                self.offline.downloads.clear_all();
+                self.offline.message = Some("Tutti i brani scaricati sono stati rimossi.".into());
+                if self.page == Page::Downloads {
+                    self.rebuild_view();
+                }
+            }
+            Msg::CacheStored(key, ok) => {
+                self.offline.caching.remove(&key);
+                if ok {
+                    self.offline.cache.record_play(&key);
+                    let prot = self.protected_cache_keys();
+                    self.offline.cache.trim(&self.config.song_cache, &prot);
+                }
+            }
+            Msg::CacheLimitGb(gb) => {
+                self.config.song_cache.limit_gb = gb;
+                let _ = self.config.save();
+                let prot = self.protected_cache_keys();
+                self.offline.cache.trim(&self.config.song_cache, &prot);
+            }
+            Msg::CacheWindowDays(days) => {
+                self.config.song_cache.window_days = days;
+                let _ = self.config.save();
+                let prot = self.protected_cache_keys();
+                self.offline.cache.trim(&self.config.song_cache, &prot);
+            }
+            Msg::CacheMinPlays(min) => {
+                self.config.song_cache.min_plays = min.max(1);
+                let _ = self.config.save();
+            }
+            Msg::ClearCache => {
+                self.offline.cache.clear_all();
+                self.offline.message = Some("Cache automatica svuotata.".into());
+            }
+            // Artist Merge
+            Msg::MergeAutoToggle(on) => {
+                let mut rules = self.library.rules.clone();
+                rules.set_auto_merge(on);
+                self.library = Arc::new(self.library.with_rules(rules));
+                self.rebuild_view();
+            }
+            Msg::MergeSplitToggle(on) => {
+                let mut rules = self.library.rules.clone();
+                rules.set_split_credits(on);
+                self.library = Arc::new(self.library.with_rules(rules));
+                self.rebuild_view();
+            }
+            Msg::MergeSearch(q) => self.merge_ui.search = q,
+            Msg::MergeSetPrimary(id) => {
+                self.merge_ui.selected_ids.remove(&id);
+                self.merge_ui.primary_id = Some(id);
+            }
+            Msg::MergeToggleSecondary(id) => {
+                if self.merge_ui.primary_id.as_deref() == Some(id.as_str()) {
+                    return Task::none();
+                }
+                if !self.merge_ui.selected_ids.remove(&id) {
+                    self.merge_ui.selected_ids.insert(id);
+                }
+            }
+            Msg::MergeApply => {
+                let Some(primary_id) = self.merge_ui.primary_id.clone() else { return Task::none() };
+                let Some(primary) = self.library.artists().iter().find(|a| a.id == primary_id).cloned() else { return Task::none() };
+                let others: Vec<ArtistItem> = self
+                    .merge_ui
+                    .selected_ids
+                    .iter()
+                    .filter_map(|sid| self.library.artists().iter().find(|a| &a.id == sid).cloned())
+                    .collect();
+                if !others.is_empty() {
+                    let refs: Vec<&ArtistItem> = others.iter().collect();
+                    let mut rules = self.library.rules.clone();
+                    rules.merge_artists(&refs, &primary);
+                    self.library = Arc::new(self.library.with_rules(rules));
+                    self.merge_ui.selected_ids.clear();
+                    self.merge_ui.message = Some(format!("Uniti in «{}».", primary.name));
+                    self.rebuild_view();
+                }
+            }
+            Msg::MergeSeparateGroup(target) => {
+                let mut rules = self.library.rules.clone();
+                rules.separate_group(&target);
+                self.library = Arc::new(self.library.with_rules(rules));
+                self.merge_ui.message = Some(format!("Separato il gruppo «{target}»."));
+                self.rebuild_view();
+            }
+            Msg::MergeStartFromArtist(id) => {
+                self.merge_ui.primary_id = Some(id);
+                self.merge_ui.selected_ids.clear();
+                self.merge_ui.search.clear();
+                self.merge_ui.message = None;
+                return self.go(Page::ArtistMerge);
+            }
+            // System
+            Msg::KeyPressed(key, modifiers, ignored) => {
+                if !self.logged_in() {
+                    return Task::none();
+                }
+                use iced::keyboard::key::Named;
+                use iced::keyboard::Key;
+                match key {
+                    Key::Named(Named::MediaPlayPause) | Key::Named(Named::MediaPlay) | Key::Named(Named::MediaPause) => {
+                        return self.toggle_play();
+                    }
+                    Key::Named(Named::MediaTrackNext) => return self.next(),
+                    Key::Named(Named::MediaTrackPrevious) => return self.previous(),
+                    Key::Named(Named::Space) if ignored && self.current_track().is_some() => return self.toggle_play(),
+                    Key::Named(Named::ArrowLeft) if modifiers.alt() => return self.update(Msg::Back),
+                    Key::Named(Named::ArrowLeft) if modifiers.control() => return self.previous(),
+                    Key::Named(Named::ArrowRight) if modifiers.control() => return self.next(),
+                    Key::Named(Named::ArrowUp) if modifiers.control() => {
+                        return self.update(Msg::Volume((self.config.volume + 0.05).min(1.0)));
+                    }
+                    Key::Named(Named::ArrowDown) if modifiers.control() => {
+                        return self.update(Msg::Volume((self.config.volume - 0.05).max(0.0)));
+                    }
+                    Key::Character(ref c) if modifiers.control() => match c.as_str() {
+                        "f" | "F" => return self.go(Page::Search),
+                        "r" | "R" => return self.fetch_everything(),
+                        "e" | "E" => return self.go(Page::Equalizer),
+                        "i" | "I" => {
+                            if let Some(id) = self.current_track().map(|t| t.id.clone()) {
+                                return self.go(Page::Info(InfoTarget::Track(id)));
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
             Msg::Tick => return self.tick(),

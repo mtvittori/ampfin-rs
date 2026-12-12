@@ -17,13 +17,30 @@ pub struct MergeRules {
     pub auto_merge_duplicates: bool,
     /// "A feat. B", "A, B": the albums go under A and B, and the combined entry disappears.
     pub split_credits: bool,
-    /// Merges made by hand: key of the merged artist → key of the artist it joins.
+    /// Effective merges (backup + local edits): key of the merged artist → key of the artist it joins.
     pub manual: HashMap<String, String>,
+    /// Local overrides made on Linux so a library refresh from the iOS/Mac backup never wipes them.
+    #[serde(default)]
+    pub local_auto_merge: Option<bool>,
+    #[serde(default)]
+    pub local_split_credits: Option<bool>,
+    #[serde(default)]
+    pub local_adds: HashMap<String, String>,
+    #[serde(default)]
+    pub local_removes: HashSet<String>,
 }
 
 impl Default for MergeRules {
     fn default() -> Self {
-        MergeRules { auto_merge_duplicates: true, split_credits: true, manual: HashMap::new() }
+        MergeRules {
+            auto_merge_duplicates: true,
+            split_credits: true,
+            manual: HashMap::new(),
+            local_auto_merge: None,
+            local_split_credits: None,
+            local_adds: HashMap::new(),
+            local_removes: HashSet::new(),
+        }
     }
 }
 
@@ -56,6 +73,84 @@ impl MergeRules {
     /// Whether `key` takes part in a manual merge, on either side.
     pub fn is_manual(&self, key: &str) -> bool {
         self.manual.contains_key(key) || self.manual.values().any(|v| v == key)
+    }
+
+    pub fn set_auto_merge(&mut self, on: bool) {
+        self.auto_merge_duplicates = on;
+        self.local_auto_merge = Some(on);
+    }
+
+    pub fn set_split_credits(&mut self, on: bool) {
+        self.split_credits = on;
+        self.local_split_credits = Some(on);
+    }
+
+    /// Merges `others` into `main` (matching `ArtistMergeStore.merge(_:into:)`).
+    pub fn merge_artists(&mut self, others: &[&ArtistItem], main: &ArtistItem) {
+        let root = self.resolve(&key(&main.name));
+        for artist in others {
+            for name in artist.names() {
+                let k = key(name);
+                if k != root {
+                    self.manual.insert(k.clone(), root.clone());
+                    self.local_adds.insert(k.clone(), root.clone());
+                    self.local_removes.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// Separates an entire manual group rooted at `root`.
+    pub fn separate_group(&mut self, root: &str) {
+        let to_remove: Vec<String> = self
+            .manual
+            .keys()
+            .filter(|k| self.resolve(k) == root)
+            .cloned()
+            .collect();
+        for k in to_remove {
+            self.manual.remove(&k);
+            self.local_adds.remove(&k);
+            self.local_removes.insert(k);
+        }
+    }
+
+    /// Groups manual merges by resolved root key, sorted by root and members.
+    pub fn manual_groups(&self) -> Vec<(String, Vec<String>)> {
+        let mut by_root: HashMap<String, Vec<String>> = HashMap::new();
+        for k in self.manual.keys() {
+            let root = self.resolve(k);
+            if k != &root {
+                by_root.entry(root).or_default().push(k.clone());
+            }
+        }
+        let mut out: Vec<(String, Vec<String>)> = by_root
+            .into_iter()
+            .map(|(root, mut members)| {
+                members.sort();
+                (root, members)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Applies the iOS/Mac server backup while keeping any local Linux overrides intact.
+    pub fn apply_server_backup(&mut self, auto_dup: Option<bool>, split: Option<bool>, manual: &[(String, String)]) {
+        if let Some(on) = self.local_auto_merge.or(auto_dup) {
+            self.auto_merge_duplicates = on;
+        }
+        if let Some(on) = self.local_split_credits.or(split) {
+            self.split_credits = on;
+        }
+        let mut merged: HashMap<String, String> = manual.iter().cloned().collect();
+        for k in &self.local_removes {
+            merged.remove(k);
+        }
+        for (k, v) in &self.local_adds {
+            merged.insert(k.clone(), v.clone());
+        }
+        self.manual = merged;
     }
 }
 
